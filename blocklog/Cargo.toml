@@ -1,0 +1,17 @@
+[package]
+name = "blocklog"
+description = "Independent Rust/WASM block-logging plugin for BeichenMC using BCP1 columnar DEFLATE segments and adaptive Bloom indexes."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+beichen-plugin-bindings.workspace = true
+beichen-plugin-fmt.workspace = true
+blocklog-core = { path = "../core" }
+parking_lot.workspace = true
+uuid.workspace = true

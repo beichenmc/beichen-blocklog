@@ -1,0 +1,63 @@
+# BlockLog — WASM columnar logging, inspection, lookup, rollback, restore & O(1) purge.
+# Config: plugins/blocklog/config.yml
+commands = ["co", "core", "coreprotect"]
+
+# Match op >= 2 fallback when no permission node is set.
+command-permission-op = 2
+
+[command-permissions]
+"co" = [
+    "coreprotect.*",
+    "coreprotect.help",
+    "coreprotect.inspect",
+    "coreprotect.lookup",
+    "coreprotect.rollback",
+    "coreprotect.restore",
+    "coreprotect.purge",
+    "coreprotect.status",
+    "coreprotect.reload",
+    "coreprotect.teleport",
+]
+"core" = [
+    "coreprotect.*",
+    "coreprotect.help",
+    "coreprotect.inspect",
+    "coreprotect.lookup",
+    "coreprotect.rollback",
+    "coreprotect.restore",
+    "coreprotect.purge",
+    "coreprotect.status",
+    "coreprotect.reload",
+    "coreprotect.teleport",
+]
+"coreprotect" = [
+    "coreprotect.*",
+    "coreprotect.help",
+    "coreprotect.inspect",
+    "coreprotect.lookup",
+    "coreprotect.rollback",
+    "coreprotect.restore",
+    "coreprotect.purge",
+    "coreprotect.status",
+    "coreprotect.reload",
+    "coreprotect.teleport",
+]
+
+[permissions]
+"coreprotect.*" = "op"
+"coreprotect.help" = "op"
+"coreprotect.inspect" = "op"
+"coreprotect.lookup" = "op"
+"coreprotect.lookup.block" = "op"
+"coreprotect.lookup.container" = "op"
+"coreprotect.lookup.chat" = "op"
+"coreprotect.lookup.command" = "op"
+"coreprotect.lookup.session" = "op"
+"coreprotect.lookup.kill" = "op"
+"coreprotect.lookup.item" = "op"
+"coreprotect.rollback" = "op"
+"coreprotect.restore" = "op"
+"coreprotect.purge" = "op"
+"coreprotect.status" = "op"
+"coreprotect.reload" = "op"
+"coreprotect.teleport" = "op"

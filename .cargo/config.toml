@@ -1,0 +1,11 @@
+# Default to wasm32-wasip2 component target for BeichenMC WASM plugins.
+[build]
+target = "wasm32-wasip2"
+
+# Use git CLI so private GitHub dependencies honor local credentials / SSH / credential helpers.
+[net]
+git-fetch-with-cli = true
+
+# Keep host build-script/proc-macro compilation working on Windows GNU toolchains.
+[target.x86_64-pc-windows-gnu]
+linker = "gcc"

@@ -1,0 +1,390 @@
+use blocklog_core::config::BlockLogConfig;
+use blocklog_core::dict::AIR_SYMBOL_ID;
+use blocklog_core::model::ActionKind;
+use blocklog_core::query::{LookupQuery, QueryMode, QueryOrigin, parse_duration_secs, parse_query};
+use blocklog_core::rollback_log::RollbackLedger;
+use blocklog_core::segment::{decode_segment, decode_wal_tolerant, encode_wal_frame, wal_path};
+use blocklog_core::store::{BlockLogStore, FileBackend, MemFileBackend};
+use uuid::Uuid;
+
+#[test]
+fn round_trip_wal_crash_recovery_and_segment_compaction() {
+    let mut backend = MemFileBackend::default();
+    let cfg = BlockLogConfig {
+        segment_target_events: 256,
+        ..Default::default()
+    };
+
+    let mut store = BlockLogStore::open(&backend, cfg.clone());
+    let w_overworld = store.dict.intern_world("minecraft:overworld", "world");
+    let alice_uuid = Uuid::from_u128(0x1111_2222_3333_4444_5555_6666_7777_8888);
+    let alice = store.dict.intern_player(alice_uuid, "Alice", 1_700_000_000, true);
+    let tnt = store.dict.intern_cause("#tnt");
+    let stone = store.dict.intern_symbol("minecraft:stone");
+    let chest = store.dict.intern_symbol("minecraft:chest[facing=north]");
+    let diamond = store.dict.intern_symbol("minecraft:diamond");
+    let zombie = store.dict.intern_symbol("minecraft:zombie");
+    let sword = store.dict.intern_symbol("minecraft:player_attack");
+
+    store.record(w_overworld, 1_700_000_001, alice, 10, 64, -5, ActionKind::BlockBreak, stone, AIR_SYMBOL_ID, 0, String::new());
+    store.record(w_overworld, 1_700_000_002, alice, 10, 64, -5, ActionKind::BlockPlace, AIR_SYMBOL_ID, chest, 0, String::new());
+    store.record(w_overworld, 1_700_000_003, alice, 10, 64, -5, ActionKind::ContainerAdd, chest, diamond, 16, String::new());
+    store.record(w_overworld, 1_700_000_004, tnt, 12, 64, -5, ActionKind::BlockExplode, stone, AIR_SYMBOL_ID, 0, String::new());
+    store.record(w_overworld, 1_700_000_005, alice, 15, 65, -2, ActionKind::EntityKill, zombie, sword, 0, String::new());
+    store.record(w_overworld, 1_700_000_006, alice, 15, 65, -2, ActionKind::PlayerChat, 0, 0, 0, "hello <world>".into());
+    store.record(w_overworld, 1_700_000_007, alice, 15, 65, -2, ActionKind::PlayerCommand, 0, 0, 0, "/co status".into());
+    store.record(w_overworld, 1_700_000_008, alice, 15, 65, -2, ActionKind::SignText, 0, 0, 0, "Line 1\nLine 2".into());
+
+    store.flush_wal(&mut backend).unwrap();
+
+    // Simulate a torn trailing write at the end of wal.bcp (crash mid-append).
+    backend.append_file(&wal_path(w_overworld), b"BCPW\x99\x00\x00\x00corrupt").unwrap();
+    let recovered = decode_wal_tolerant(&backend.read_file(&wal_path(w_overworld)).unwrap());
+    assert_eq!(recovered.len(), 8);
+
+    // Reopen from scratch — all 8 events survive WAL replay!
+    let mut reopened = BlockLogStore::open(&backend, cfg.clone());
+    assert_eq!(reopened.stats().total_events, 8);
+
+    // Seal into an immutable compressed .bcp segment and reopen again.
+    let meta = reopened.seal_world(&mut backend, w_overworld).unwrap().unwrap();
+    assert_eq!(meta.event_count, 8);
+    let seg_bytes = backend.read_file(&meta.file_path()).unwrap();
+    let (_, decoded) = decode_segment(&seg_bytes).unwrap();
+    assert_eq!(decoded.len(), 8);
+    assert_eq!(decoded[2].kind, ActionKind::ContainerAdd);
+    assert_eq!(decoded[2].amount, 16);
+    assert_eq!(decoded[5].text, "hello <world>");
+    assert_eq!(decoded[7].text, "Line 1\nLine 2");
+
+    // Verify player rename history works in actor lookups.
+    reopened.dict.intern_player(alice_uuid, "AliceRenamed", 1_700_000_100, true);
+    assert_eq!(reopened.dict.find_actors("Alice"), vec![alice]);
+    assert_eq!(reopened.dict.find_actors("AliceRenamed"), vec![alice]);
+
+    // Inspect exact block (10, 64, -5).
+    let inspect = reopened.query_sync(&backend, LookupQuery::inspect_block(w_overworld, 10, 64, -5, false));
+    assert_eq!(inspect.matches.len(), 3);
+    assert_eq!(inspect.matches[0].kind, ActionKind::ContainerAdd);
+    assert_eq!(inspect.matches[0].amount, 16);
+    assert_eq!(inspect.matches[1].kind, ActionKind::BlockPlace);
+    assert_eq!(inspect.matches[2].kind, ActionKind::BlockBreak);
+
+    // Make sure encode_wal_frame on empty is empty.
+    assert!(encode_wal_frame(&[]).is_empty());
+}
+
+#[test]
+fn bloom_pruning_skips_distant_segments_and_purge_drops_segments_o1() {
+    let mut backend = MemFileBackend::default();
+    let cfg = BlockLogConfig::default();
+    let mut store = BlockLogStore::open(&backend, cfg.clone());
+    let wid = store.dict.intern_world("minecraft:overworld", "world");
+    let bob = store.dict.intern_cause("Bob");
+    let stone = store.dict.intern_symbol("minecraft:stone");
+
+    // Create 12 distinct segments in far-apart chunks with increasing timestamps.
+    for seg_i in 0..12 {
+        let base_x = seg_i * 512;
+        let base_t = 1_700_000_000 + i64::from(seg_i) * 3_600;
+        for j in 0..100 {
+            store.record(
+                wid,
+                base_t + j,
+                bob,
+                base_x + (j as i32 % 16),
+                64,
+                0,
+                ActionKind::BlockBreak,
+                stone,
+                AIR_SYMBOL_ID,
+                0,
+                String::new(),
+            );
+        }
+        store.seal_world(&mut backend, wid).unwrap();
+    }
+
+    assert_eq!(store.stats().segment_count, 12);
+
+    // Inspect a block in segment 0 — Bloom + bbox must prune all 11 other segments!
+    let job = store.query_sync(&backend, LookupQuery::inspect_block(wid, 5, 64, 0, false));
+    assert_eq!(job.pruned_segments, 11, "expected 11/12 segments pruned");
+    assert_eq!(job.scanned_segments, 1);
+    assert!(!job.matches.is_empty());
+
+    // Purge segments strictly older than seg 6 (6 whole segments dropped O(1)).
+    let cutoff = 1_700_000_000 + 6 * 3_600;
+    let rep = store.purge(&mut backend, cutoff, Some(wid), false).unwrap();
+    assert_eq!(rep.segments_dropped, 6);
+    assert_eq!(rep.events_removed, 600);
+    assert!(rep.bytes_freed > 0);
+    assert_eq!(store.stats().segment_count, 6);
+}
+
+#[test]
+fn rollback_ledger_coalesce_split_and_roundtrip() {
+    let mut rb = RollbackLedger::new();
+    rb.mark_many(&[1, 2, 3, 4, 5, 10, 11, 12]);
+    assert_eq!(rb.range_count(), 2);
+    assert_eq!(rb.rolled_back_count(), 8);
+    assert!(rb.is_rolled_back(3));
+    assert!(!rb.is_rolled_back(6));
+
+    // Restore middle IDs -> splits (1..=5) into (1..=2) and (5..=5).
+    rb.clear_many(&[3, 4, 10]);
+    assert!(rb.is_rolled_back(2));
+    assert!(!rb.is_rolled_back(3));
+    assert!(!rb.is_rolled_back(4));
+    assert!(rb.is_rolled_back(5));
+    assert!(!rb.is_rolled_back(10));
+    assert!(rb.is_rolled_back(11));
+
+    let enc = rb.encode();
+    let dec = RollbackLedger::decode(&enc).unwrap();
+    assert_eq!(dec.rolled_back_count(), 5);
+    assert!(dec.is_rolled_back(12));
+    assert!(!dec.is_rolled_back(3));
+}
+
+#[test]
+fn query_parser_and_ephemeral_world_filtering() {
+    let cfg = BlockLogConfig::default();
+    assert!(cfg.is_world_tracked("minecraft:overworld", "world"));
+    assert!(cfg.is_world_tracked("minecraft:the_nether", "world_nether"));
+    assert!(cfg.is_world_tracked("uhcmundo:lobby", "uhcmundo_lobby"));
+    assert!(!cfg.is_world_tracked("beichen:uhc_17", "uhc_17"));
+    assert!(!cfg.is_world_tracked("beichen:arena_03", "arena_03"));
+    assert!(!cfg.is_world_tracked("beichen:meetup_9", "meetup_9"));
+
+    assert_eq!(parse_duration_secs("30s").unwrap(), 30);
+    assert_eq!(parse_duration_secs("1.5h").unwrap(), 5400);
+    assert_eq!(parse_duration_secs("1w2d3h4m5s").unwrap(), 604800 + 172800 + 10800 + 240 + 5);
+
+    let mut store = BlockLogStore::open(&MemFileBackend::default(), cfg.clone());
+    let wid = store.dict.intern_world("minecraft:overworld", "world");
+    let _alice = store.dict.intern_cause("Alice");
+    let _stone = store.dict.intern_symbol("minecraft:stone");
+    let _oak = store.dict.intern_symbol("minecraft:oak_stairs[facing=north]");
+
+    let origin = QueryOrigin { world_id: Some(wid), x: 100, y: 64, z: -50 };
+    let args: Vec<String> = ["u:Alice", "t:2h-1h", "r:25", "a:+block,-container", "i:oak_stairs", "#preview"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let now = 1_700_010_000;
+    let q = parse_query(&args, Some(&origin), &store.dict, &cfg, now, QueryMode::Rollback).unwrap();
+    assert_eq!(q.time_from, Some(now - 7200));
+    assert_eq!(q.time_to, Some(now - 3600));
+    assert!(q.preview);
+    assert_eq!(q.include_actors.len(), 1);
+    assert_eq!(q.include_symbols.len(), 1);
+}
+
+#[test]
+fn benchmark_100k_realistic_minecraft_events_compression_density() {
+    let mut backend = MemFileBackend::default();
+    let cfg = BlockLogConfig::default(); // 65,536 events/segment, deflate level 6
+    let mut store = BlockLogStore::open(&backend, cfg);
+    let wid = store.dict.intern_world("minecraft:overworld", "world");
+
+    let players: Vec<u32> = (0..25)
+        .map(|i| {
+            store.dict.intern_player(
+                Uuid::from_u128(1000 + i as u128),
+                &format!("Player{i:02}"),
+                1_700_000_000,
+                true,
+            )
+        })
+        .collect();
+    let tnt = store.dict.intern_cause("#tnt");
+
+    let blocks: Vec<u32> = [
+        "minecraft:stone",
+        "minecraft:deepslate",
+        "minecraft:cobblestone",
+        "minecraft:dirt",
+        "minecraft:oak_planks",
+        "minecraft:oak_log[axis=y]",
+        "minecraft:iron_ore",
+        "minecraft:coal_ore",
+        "minecraft:torch",
+        "minecraft:glass",
+        "minecraft:oak_stairs[facing=north,half=bottom]",
+        "minecraft:chest[facing=east]",
+    ]
+    .iter()
+    .map(|s| store.dict.intern_symbol(s))
+    .collect();
+    let diamond = store.dict.intern_symbol("minecraft:diamond");
+
+    // Simulate 100,000 realistic mixed events:
+    // - 55% strip-mining / cave mining bursts (correlated positions & blocks)
+    // - 25% building / placing structures
+    // - 15% TNT explosion craters
+    // - 3% container looting
+    // - 2% chat/commands
+    let mut t = 1_700_000_000i64;
+    let total_events = 100_000usize;
+    let mut px = 0i32;
+    let mut pz = 0i32;
+
+    for i in 0..total_events {
+        if i % 4 == 0 {
+            t += 1;
+        }
+        let actor = players[(i / 64) % players.len()];
+        let bucket = i % 100;
+        if bucket < 55 {
+            // Strip mining 1x2 tunnel.
+            px += (i % 2) as i32;
+            let py = 12 + ((i % 2) as i32);
+            if i % 1024 == 0 {
+                pz += 3;
+                px = 0;
+            }
+            let blk = if i % 17 == 0 { blocks[6] } else if i % 9 == 0 { blocks[1] } else { blocks[0] };
+            store.record(wid, t, actor, px, py, pz, ActionKind::BlockBreak, blk, AIR_SYMBOL_ID, 0, String::new());
+        } else if bucket < 80 {
+            // Building wall / floor.
+            let bx = 500 + ((i % 32) as i32);
+            let by = 64 + (((i / 32) % 8) as i32);
+            let bz = -200 + (((i / 256) % 32) as i32);
+            let blk = blocks[4 + (i % 4)];
+            store.record(wid, t, actor, bx, by, bz, ActionKind::BlockPlace, AIR_SYMBOL_ID, blk, 0, String::new());
+        } else if bucket < 95 {
+            // TNT crater.
+            let ex = -300 + ((i % 7) as i32);
+            let ey = 62 + (((i / 7) % 5) as i32);
+            let ez = 300 + (((i / 35) % 7) as i32);
+            store.record(wid, t, tnt, ex, ey, ez, ActionKind::BlockExplode, blocks[3], AIR_SYMBOL_ID, 0, String::new());
+        } else if bucket < 98 {
+            store.record(wid, t, actor, 505, 65, -195, ActionKind::ContainerRemove, blocks[11], diamond, ((i % 8) + 1) as u32, String::new());
+        } else {
+            store.record(wid, t, actor, 505, 65, -195, ActionKind::PlayerChat, 0, 0, 0, format!("gg nice fight #{i}"));
+        }
+
+        store.maybe_seal_one(&mut backend).unwrap();
+    }
+    store.seal_world(&mut backend, wid).unwrap();
+
+    let stats = store.stats();
+    let actual_disk_bytes = backend.total_bytes();
+    let bpe = actual_disk_bytes as f64 / total_events as f64;
+    println!(
+        "[BCP1 BENCH] 100,000 mixed MC events -> {} bytes ({:.2} bytes/event, {} segments, ratio vs 150B SQLite = {:.1}x smaller)",
+        actual_disk_bytes,
+        bpe,
+        stats.segment_count,
+        150.0 / bpe
+    );
+    assert_eq!(stats.total_events, total_events as u64);
+    assert!(bpe < 10.0, "expected <10 B/event, got {bpe:.2} B/event");
+}
+
+#[test]
+fn benchmark_100k_chaotic_50_player_interleaved_density() {
+    let mut backend = MemFileBackend::default();
+    let cfg = BlockLogConfig::default();
+    let mut store = BlockLogStore::open(&backend, cfg);
+    let wid = store.dict.intern_world("minecraft:overworld", "world");
+
+    let players: Vec<u32> = (0..50)
+        .map(|i| {
+            store.dict.intern_player(
+                Uuid::from_u128(5000 + i as u128),
+                &format!("SurvivalPlayer_{i:02}"),
+                1_700_000_000,
+                true,
+            )
+        })
+        .collect();
+    let blocks: Vec<u32> = [
+        "minecraft:stone",
+        "minecraft:deepslate",
+        "minecraft:dirt",
+        "minecraft:grass_block[snowy=false]",
+        "minecraft:cobblestone",
+        "minecraft:oak_planks",
+        "minecraft:spruce_log[axis=y]",
+        "minecraft:sand",
+        "minecraft:gravel",
+        "minecraft:iron_ore",
+        "minecraft:coal_ore",
+        "minecraft:diamond_ore",
+        "minecraft:oak_stairs[facing=north,half=bottom]",
+        "minecraft:oak_stairs[facing=east,half=bottom]",
+        "minecraft:torch",
+        "minecraft:glass_pane[north=true,south=true]",
+        "minecraft:chest[facing=south]",
+        "minecraft:water[level=0]",
+    ]
+    .iter()
+    .map(|s| store.dict.intern_symbol(s))
+    .collect();
+
+    // Track 50 independent players walking/mining/building around 50 distant bases in [-2000, 2000],
+    // interleaved round-robin / pseudo-randomly EVERY SINGLE EVENT (worst case for delta coding!).
+    let mut pos: Vec<(i32, i32, i32)> = (0..50)
+        .map(|i| ((i * 197 % 4000) - 2000, 12 + (i * 7 % 70), (i * 313 % 4000) - 2000))
+        .collect();
+
+    let mut rng: u64 = 0xDEAD_BEEF_CAFE_BABEu64;
+    let mut next_u64 = || {
+        rng ^= rng << 13;
+        rng ^= rng >> 7;
+        rng ^= rng << 17;
+        rng
+    };
+
+    let mut t = 1_700_000_000i64;
+    let total_events = 100_000usize;
+    for i in 0..total_events {
+        if i % 8 == 0 {
+            t += 1;
+        }
+        let r = next_u64();
+        let pidx = (r as usize) % players.len();
+        let actor = players[pidx];
+        let (x, y, z) = &mut pos[pidx];
+        *x += ((r >> 8) % 3) as i32 - 1;
+        *y = (*y + (((r >> 12) % 3) as i32 - 1)).clamp(-60, 200);
+        *z += ((r >> 16) % 3) as i32 - 1;
+
+        let blk = blocks[((r >> 20) as usize) % blocks.len()];
+        let kind = match (r >> 28) % 20 {
+            0..=9 => ActionKind::BlockBreak,
+            10..=16 => ActionKind::BlockPlace,
+            17 => ActionKind::BlockInteract,
+            18 => ActionKind::ContainerRemove,
+            _ => ActionKind::PlayerChat,
+        };
+        match kind {
+            ActionKind::BlockPlace => {
+                store.record(wid, t, actor, *x, *y, *z, kind, AIR_SYMBOL_ID, blk, 0, String::new());
+            }
+            ActionKind::ContainerRemove => {
+                store.record(wid, t, actor, *x, *y, *z, kind, blocks[16], blk, (((r >> 36) % 64) + 1) as u32, String::new());
+            }
+            ActionKind::PlayerChat => {
+                store.record(wid, t, actor, *x, *y, *z, kind, 0, 0, 0, format!("msg {} at {},{}", r & 0xFFFF, *x, *z));
+            }
+            _ => {
+                store.record(wid, t, actor, *x, *y, *z, kind, blk, AIR_SYMBOL_ID, 0, String::new());
+            }
+        }
+        store.maybe_seal_one(&mut backend).unwrap();
+    }
+    store.seal_world(&mut backend, wid).unwrap();
+
+    let actual_disk_bytes = backend.total_bytes();
+    let bpe = actual_disk_bytes as f64 / total_events as f64;
+    println!(
+        "[BCP1 BENCH CHAOTIC 50p] 100,000 interleaved 50-player events -> {} bytes ({:.2} bytes/event, ratio vs 150B SQLite = {:.1}x smaller)",
+        actual_disk_bytes,
+        bpe,
+        150.0 / bpe
+    );
+    assert!(bpe < 14.0, "expected <14 B/event even for chaotic 50-player interleaved stream, got {bpe:.2}");
+}

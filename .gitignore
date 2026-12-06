@@ -1,0 +1,4 @@
+/target/
+*.cwasm
+.vanilla/
+vanilla-data/
