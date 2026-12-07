@@ -1273,7 +1273,10 @@ impl Guest for BlockLogPlugin {
             log_pickup: events::register(EventKind::PickupItem, Priority::Monitor, true),
             log_entity_death: events::register(EventKind::EntityDeath, Priority::Monitor, true),
             log_player_death: events::register(EventKind::PlayerDeath, Priority::Monitor, true),
-            log_chat: events::register(EventKind::AsyncChat, Priority::Monitor, true),
+            // High (ignore_cancelled): runs after vanish (Low) and game-mode chat handlers
+            // (Normal) so blocked/private lines are skipped, yet before chatcolor/chat (Highest)
+            // cancel vanilla PlayerChat to deliver unsigned formatted SystemChat.
+            log_chat: events::register(EventKind::AsyncChat, Priority::High, true),
             log_cmd: events::register(EventKind::PlayerCommandPreprocess, Priority::Monitor, true),
             log_join: events::register(EventKind::PlayerJoin, Priority::Monitor, false),
             log_quit: events::register(EventKind::PlayerQuit, Priority::Monitor, false),
