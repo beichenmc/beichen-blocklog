@@ -69,13 +69,13 @@ impl AdaptiveBloom {
     }
 
     pub fn decode(data: &[u8], cursor: &mut usize) -> Result<Self, String> {
-        if *cursor + 3 > data.len() {
+        if 3 > data.len().saturating_sub(*cursor) {
             return Err("truncated bloom header".into());
         }
         let hashes = data[*cursor];
         let len = u16::from_le_bytes([data[*cursor + 1], data[*cursor + 2]]) as usize;
         *cursor += 3;
-        if *cursor + len > data.len() {
+        if len > data.len().saturating_sub(*cursor) {
             return Err("truncated bloom payload".into());
         }
         let bits = data[*cursor..*cursor + len].to_vec();

@@ -382,7 +382,7 @@ impl GlobalDict {
             let has_uuid = body[c];
             c += 1;
             let uuid = if has_uuid != 0 {
-                if c + 16 > body.len() {
+                if 16 > body.len().saturating_sub(c) {
                     return Err("dict.bin truncated actor uuid".into());
                 }
                 let mut u = [0u8; 16];
@@ -395,7 +395,7 @@ impl GlobalDict {
             let n_past = read_u32(body, &mut c)? as usize;
             let mut past_names = Vec::with_capacity(n_past.min(64));
             for _ in 0..n_past {
-                if c + 8 > body.len() {
+                if 8 > body.len().saturating_sub(c) {
                     return Err("dict.bin truncated past name ts".into());
                 }
                 let ts = i64::from_le_bytes(body[c..c + 8].try_into().unwrap());
@@ -457,7 +457,7 @@ fn write_str(buf: &mut Vec<u8>, s: &str) {
 }
 
 fn read_u32(data: &[u8], c: &mut usize) -> Result<u32, String> {
-    if *c + 4 > data.len() {
+    if 4 > data.len().saturating_sub(*c) {
         return Err("dict.bin unexpected EOF (u32)".into());
     }
     let v = u32::from_le_bytes(data[*c..*c + 4].try_into().unwrap());
@@ -467,7 +467,7 @@ fn read_u32(data: &[u8], c: &mut usize) -> Result<u32, String> {
 
 fn read_str(data: &[u8], c: &mut usize) -> Result<String, String> {
     let len = read_u32(data, c)? as usize;
-    if *c + len > data.len() {
+    if len > data.len().saturating_sub(*c) {
         return Err("dict.bin unexpected EOF (str)".into());
     }
     let s = std::str::from_utf8(&data[*c..*c + len])

@@ -200,10 +200,13 @@ impl BlockLogStore {
         for &(wid, eid) in &manifest.next_event_id {
             hot.entry(wid).or_default().next_seq_id = eid;
         }
+        let mut max_sealed_seq_by_world: HashMap<u16, u64> = HashMap::new();
         for seg in &manifest.segments {
             let entry = hot.entry(seg.world_id).or_default();
             entry.next_seg_seq = entry.next_seg_seq.max(seg.seq.saturating_add(1));
             entry.next_seq_id = entry.next_seq_id.max(seg.last_seq_id.saturating_add(1));
+            let max_s = max_sealed_seq_by_world.entry(seg.world_id).or_insert(0);
+            *max_s = (*max_s).max(seg.last_seq_id);
         }
 
         // Load rollback ledgers and replay crash-safe WAL files for every known world.
@@ -216,7 +219,13 @@ impl BlockLogStore {
             }
             if let Some(wal_bytes) = backend.read_file(&wal_path(w.id)) {
                 let wal_len = wal_bytes.len() as u64;
-                let replayed = decode_wal_tolerant(&wal_bytes);
+                let max_sealed = max_sealed_seq_by_world.get(&w.id).copied().unwrap_or(0);
+                let mut replayed = decode_wal_tolerant(&wal_bytes);
+                // Deduplicate any WAL events already persisted inside a sealed segment
+                // (e.g., if a crash occurred after writing manifest.bin but before unlinking wal.bcp).
+                if max_sealed > 0 {
+                    replayed.retain(|e| e.seq_id > max_sealed);
+                }
                 if !replayed.is_empty() {
                     let entry = hot.entry(w.id).or_default();
                     let max_id = replayed.iter().map(|e| e.seq_id).max().unwrap_or(0);
@@ -344,7 +353,6 @@ impl BlockLogStore {
         entry.events.clear();
         entry.wal_flushed_len = 0;
         entry.wal_bytes = 0;
-        backend.remove_file(&wal_path(world_id));
         self.segments.push(meta.clone());
         self.manifest_dirty = true;
 
@@ -354,7 +362,11 @@ impl BlockLogStore {
             backend.write_file(DICT_FILE, encoded)?;
             self.dict.clear_dirty();
         }
+        // Persist manifest BEFORE unlinking WAL so a crash mid-seal never loses events;
+        // if a crash occurs after manifest write and before WAL unlink, `open()` deduplicates
+        // WAL events by `seq_id > max_sealed_seq_id`.
         self.persist_manifest(backend)?;
+        backend.remove_file(&wal_path(world_id));
         Ok(Some(meta))
     }
 

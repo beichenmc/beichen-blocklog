@@ -177,7 +177,8 @@ impl RollbackLedger {
             return Err("rb.bin bad header".into());
         }
         let count = u32::from_le_bytes(body[5..9].try_into().unwrap()) as usize;
-        if 9 + count * 16 != body.len() {
+        let expected_len = count.checked_mul(16).and_then(|n| n.checked_add(9));
+        if expected_len != Some(body.len()) {
             return Err("rb.bin length mismatch".into());
         }
         let mut ranges = Vec::with_capacity(count);

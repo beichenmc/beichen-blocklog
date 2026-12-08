@@ -23,6 +23,9 @@ const SEG_MAGIC: &[u8; 4] = b"BCP1";
 const SEG_VERSION: u8 = 1;
 const CODEC_RAW: u8 = 0;
 const CODEC_DEFLATE: u8 = 1;
+/// Hard cap on uncompressed segment payload size (64 MiB) to protect WASM heap
+/// against corrupted or malicious deflate streams.
+const MAX_SEGMENT_DECODED_BYTES: usize = 64 * 1024 * 1024;
 
 const WAL_FRAME_MAGIC: &[u8; 4] = b"BCPW";
 const MANIFEST_MAGIC: &[u8; 4] = b"BCPM";
@@ -78,7 +81,7 @@ impl SegmentMeta {
     }
 
     pub fn decode(data: &[u8], c: &mut usize) -> Result<Self, String> {
-        if *c + 74 > data.len() {
+        if 74 > data.len().saturating_sub(*c) {
             return Err("truncated SegmentMeta".into());
         }
         let world_id = read_u16_le(data, c);
@@ -359,21 +362,31 @@ pub fn decode_segment(data: &[u8]) -> Result<(SegmentMeta, Vec<RawEvent>), Strin
     let codec = body[5];
     let mut c = 6usize;
     let meta = SegmentMeta::decode(body, &mut c)?;
-    if c + 4 > body.len() {
+    if 4 > body.len().saturating_sub(c) {
         return Err("segment truncated payload len".into());
     }
     let payload_len = read_u32_le(body, &mut c) as usize;
-    if c + payload_len != body.len() {
+    if payload_len != body.len().saturating_sub(c) {
         return Err("segment payload length mismatch".into());
     }
     let payload = &body[c..c + payload_len];
     let raw_body = match codec {
-        CODEC_RAW => payload.to_vec(),
+        CODEC_RAW => {
+            if payload.len() > MAX_SEGMENT_DECODED_BYTES {
+                return Err("segment raw body exceeds size limit".into());
+            }
+            payload.to_vec()
+        }
         CODEC_DEFLATE => {
-            let mut dec = DeflateDecoder::new(payload);
+            let dec = DeflateDecoder::new(payload);
+            let mut limited = dec.take((MAX_SEGMENT_DECODED_BYTES as u64) + 1);
             let mut out = Vec::new();
-            dec.read_to_end(&mut out)
+            limited
+                .read_to_end(&mut out)
                 .map_err(|e| format!("segment deflate decode failed: {e}"))?;
+            if out.len() > MAX_SEGMENT_DECODED_BYTES {
+                return Err("segment deflated body exceeds size limit".into());
+            }
             out
         }
         other => return Err(format!("segment unsupported codec {other}")),
@@ -387,7 +400,7 @@ pub fn decode_segment(data: &[u8]) -> Result<(SegmentMeta, Vec<RawEvent>), Strin
     let mut cols: [&[u8]; 11] = [&[]; 11];
     for slot in &mut cols {
         let len = read_varu32(&raw_body, &mut bc)? as usize;
-        if bc + len > raw_body.len() {
+        if len > raw_body.len().saturating_sub(bc) {
             return Err("segment column truncated".into());
         }
         *slot = &raw_body[bc..bc + len];
@@ -395,6 +408,9 @@ pub fn decode_segment(data: &[u8]) -> Result<(SegmentMeta, Vec<RawEvent>), Strin
     }
 
     let n = meta.event_count as usize;
+    if cols[1].len() != n {
+        return Err("segment kind column length mismatch".into());
+    }
     let mut events = Vec::with_capacity(n);
     let mut c_seq = 0;
     let mut c_dt = 0;
@@ -406,10 +422,6 @@ pub fn decode_segment(data: &[u8]) -> Result<(SegmentMeta, Vec<RawEvent>), Strin
     let mut c_new = 0;
     let mut c_amt = 0;
     let mut c_txt = 0;
-
-    if cols[1].len() != n {
-        return Err("segment kind column length mismatch".into());
-    }
 
     let mut prev_seq = meta.first_seq_id;
     let mut prev_time = base_time;
@@ -456,7 +468,7 @@ pub fn decode_segment(data: &[u8]) -> Result<(SegmentMeta, Vec<RawEvent>), Strin
         };
         let text = if kind.has_text() {
             let tlen = read_varu32(cols[10], &mut c_txt)? as usize;
-            if c_txt + tlen > cols[10].len() {
+            if tlen > cols[10].len().saturating_sub(c_txt) {
                 return Err("segment text truncated".into());
             }
             let s = std::str::from_utf8(&cols[10][c_txt..c_txt + tlen])
@@ -529,12 +541,12 @@ pub fn encode_wal_frame(events: &[RawEvent]) -> Vec<u8> {
 pub fn decode_wal_tolerant(data: &[u8]) -> Vec<RawEvent> {
     let mut out = Vec::new();
     let mut c = 0usize;
-    while c + 12 <= data.len() {
+    while 12 <= data.len().saturating_sub(c) {
         if &data[c..c + 4] != WAL_FRAME_MAGIC {
             break;
         }
         let len = u32::from_le_bytes(data[c + 4..c + 8].try_into().unwrap()) as usize;
-        if c + 12 + len > data.len() {
+        if len > data.len().saturating_sub(c + 12) {
             break;
         }
         let payload = &data[c + 8..c + 8 + len];
@@ -578,7 +590,7 @@ fn decode_wal_payload(p: &[u8]) -> Result<Vec<RawEvent>, String> {
         };
         let text = if kind.has_text() {
             let tlen = read_varu32(p, &mut c)? as usize;
-            if c + tlen > p.len() {
+            if tlen > p.len().saturating_sub(c) {
                 return Err("wal truncated text".into());
             }
             let s = std::str::from_utf8(&p[c..c + tlen])
@@ -657,13 +669,13 @@ impl Manifest {
             return Err("manifest.bin bad header".into());
         }
         let mut c = 5usize;
-        if c + 4 > body.len() {
+        if 4 > body.len().saturating_sub(c) {
             return Err("manifest truncated".into());
         }
         let n_seg_seq = read_u32_le(body, &mut c) as usize;
         let mut next_seg_seq = Vec::with_capacity(n_seg_seq.min(4096));
         for _ in 0..n_seg_seq {
-            if c + 6 > body.len() {
+            if 6 > body.len().saturating_sub(c) {
                 return Err("manifest truncated next_seg_seq".into());
             }
             let wid = read_u16_le(body, &mut c);
@@ -671,13 +683,13 @@ impl Manifest {
             next_seg_seq.push((wid, seq));
         }
 
-        if c + 4 > body.len() {
+        if 4 > body.len().saturating_sub(c) {
             return Err("manifest truncated next_event_id count".into());
         }
         let n_eids = read_u32_le(body, &mut c) as usize;
         let mut next_event_id = Vec::with_capacity(n_eids.min(4096));
         for _ in 0..n_eids {
-            if c + 10 > body.len() {
+            if 10 > body.len().saturating_sub(c) {
                 return Err("manifest truncated next_event_id".into());
             }
             let wid = read_u16_le(body, &mut c);
@@ -685,7 +697,7 @@ impl Manifest {
             next_event_id.push((wid, eid));
         }
 
-        if c + 4 > body.len() {
+        if 4 > body.len().saturating_sub(c) {
             return Err("manifest truncated segment count".into());
         }
         let n_segs = read_u32_le(body, &mut c) as usize;

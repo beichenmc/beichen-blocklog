@@ -388,3 +388,106 @@ fn benchmark_100k_chaotic_50_player_interleaved_density() {
     );
     assert!(bpe < 14.0, "expected <14 B/event even for chaotic 50-player interleaved stream, got {bpe:.2}");
 }
+
+#[test]
+fn wal_replay_deduplicates_already_sealed_events_after_crash_mid_seal() {
+    let mut backend = MemFileBackend::default();
+    let cfg = BlockLogConfig::default();
+    let mut store = BlockLogStore::open(&backend, cfg.clone());
+    let wid = store.dict.intern_world("minecraft:overworld", "world");
+    let alice = store.dict.intern_cause("Alice");
+    let stone = store.dict.intern_symbol("minecraft:stone");
+
+    for i in 0..5 {
+        store.record(
+            wid,
+            1_700_000_000 + i,
+            alice,
+            i as i32,
+            64,
+            0,
+            ActionKind::BlockBreak,
+            stone,
+            AIR_SYMBOL_ID,
+            0,
+            String::new(),
+        );
+    }
+    store.flush_wal(&mut backend).unwrap();
+    // Save a copy of the WAL as if `remove_file(wal.bcp)` never completed after `seal_world`.
+    let stale_wal = backend.read_file(&wal_path(wid)).unwrap();
+    store.seal_world(&mut backend, wid).unwrap();
+
+    // Record 2 new events after the seal and flush them, then prepend the stale WAL.
+    for i in 5..7 {
+        store.record(
+            wid,
+            1_700_000_000 + i,
+            alice,
+            i as i32,
+            64,
+            0,
+            ActionKind::BlockBreak,
+            stone,
+            AIR_SYMBOL_ID,
+            0,
+            String::new(),
+        );
+    }
+    store.flush_wal(&mut backend).unwrap();
+    let new_wal = backend.read_file(&wal_path(wid)).unwrap();
+    let mut combined_wal = stale_wal;
+    combined_wal.extend_from_slice(&new_wal);
+    backend.write_file(&wal_path(wid), combined_wal).unwrap();
+
+    // Reopening must replay ONLY the 2 unsealed events, not duplicate the 5 sealed ones.
+    let reopened = BlockLogStore::open(&backend, cfg);
+    let stats = reopened.stats();
+    assert_eq!(stats.total_events, 7);
+    assert_eq!(stats.hot_events, 2);
+}
+
+#[test]
+fn decoders_reject_corrupted_and_oversized_headers_without_panicking() {
+    use blocklog_core::bloom::AdaptiveBloom;
+    use blocklog_core::dict::GlobalDict;
+
+    // RollbackLedger with huge count (would overflow 9 + count * 16 on 32-bit targets).
+    let mut bad_rb = Vec::new();
+    bad_rb.extend_from_slice(b"BCPR");
+    bad_rb.push(1);
+    bad_rb.extend_from_slice(&0x1000_0001u32.to_le_bytes());
+    let crc = crc32fast::hash(&bad_rb);
+    bad_rb.extend_from_slice(&crc.to_le_bytes());
+    assert!(RollbackLedger::decode(&bad_rb).is_err());
+
+    // Bloom with truncated payload.
+    let mut c = 0usize;
+    assert!(AdaptiveBloom::decode(&[4, 0xFF, 0xFF, 0x00], &mut c).is_err());
+
+    // Dict with huge string length.
+    let mut bad_dict = Vec::new();
+    bad_dict.extend_from_slice(b"BCPD");
+    bad_dict.push(1);
+    bad_dict.extend_from_slice(&1u32.to_le_bytes()); // 1 world
+    bad_dict.extend_from_slice(&u32::MAX.to_le_bytes()); // impossible string len
+    let crc = crc32fast::hash(&bad_dict);
+    bad_dict.extend_from_slice(&crc.to_le_bytes());
+    assert!(GlobalDict::decode(&bad_dict).is_err());
+
+    // Segment with mismatched/huge event_count in header must fail before allocating.
+    let mut backend = MemFileBackend::default();
+    let mut store = BlockLogStore::open(&backend, BlockLogConfig::default());
+    let wid = store.dict.intern_world("minecraft:overworld", "world");
+    let alice = store.dict.intern_cause("Alice");
+    let stone = store.dict.intern_symbol("minecraft:stone");
+    store.record(wid, 1_700_000_000, alice, 0, 64, 0, ActionKind::BlockBreak, stone, AIR_SYMBOL_ID, 0, String::new());
+    let meta = store.seal_world(&mut backend, wid).unwrap().unwrap();
+    let mut bytes = backend.read_file(&meta.file_path()).unwrap();
+    // Corrupt event_count (at offset 6 + 6 = 12) to u32::MAX and recompute CRC.
+    bytes[12..16].copy_from_slice(&u32::MAX.to_le_bytes());
+    let body_len = bytes.len() - 4;
+    let new_crc = crc32fast::hash(&bytes[..body_len]);
+    bytes[body_len..].copy_from_slice(&new_crc.to_le_bytes());
+    assert!(decode_segment(&bytes).is_err());
+}
