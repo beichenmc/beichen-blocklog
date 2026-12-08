@@ -10,16 +10,16 @@ license = "MIT"
 publish = false
 
 [workspace.dependencies]
-mc-nbt = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.2.0-mc26.3" }
-mc-protocol = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.2.0-mc26.3" }
-mc-data = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.2.0-mc26.3" }
-beichen-plugin-fmt = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.2.0-mc26.3" }
-beichen-plugin-bindings = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.2.0-mc26.3" }
-beichen-plugin-types = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.2.0-mc26.3" }
-beichen-menu = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.2.0-mc26.3" }
-beichen-world = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.2.0-mc26.3" }
-mc-loot = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.2.0-mc26.3" }
-mc-rules = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.2.0-mc26.3" }
+mc-nbt = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.3.0-mc26.4" }
+mc-protocol = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.3.0-mc26.4" }
+mc-data = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.3.0-mc26.4" }
+beichen-plugin-fmt = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.3.0-mc26.4" }
+beichen-plugin-bindings = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.3.0-mc26.4" }
+beichen-plugin-types = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.3.0-mc26.4" }
+beichen-menu = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.3.0-mc26.4" }
+beichen-world = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.3.0-mc26.4" }
+mc-loot = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.3.0-mc26.4" }
+mc-rules = { git = "https://github.com/beichenmc/beichenmc.git", tag = "v0.3.0-mc26.4" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

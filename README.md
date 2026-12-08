@@ -2,7 +2,7 @@
 
 Independent Rust/WASM block-logging and rollback plugin for BeichenMC with CoreProtect-compatible `/co` commands, `BCP1` columnar DEFLATE segments, and adaptive Bloom indexes.
 
-Target runtime: **BeichenMC `v0.2.0-mc26.3`** (`beichenmc:plugin` WIT / `wasm32-wasip2`).
+Target runtime: **BeichenMC `v0.3.0-mc26.4`** (`beichenmc:plugin` WIT / `wasm32-wasip2`).
 
 ## Build
 
