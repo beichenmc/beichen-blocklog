@@ -10,6 +10,7 @@ publish.workspace = true
 crate-type = ["cdylib"]
 
 [features]
+default = ["fast-batch"]
 fast-batch = []
 
 [dependencies]
