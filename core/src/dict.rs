@@ -96,6 +96,14 @@ impl GlobalDict {
         &self.worlds
     }
 
+    pub fn actors(&self) -> &[ActorEntry] {
+        &self.actors
+    }
+
+    pub fn symbols(&self) -> &[String] {
+        &self.symbols
+    }
+
     /// Intern a world by dimension key + Bukkit name.
     pub fn intern_world(&mut self, key: &str, name: &str) -> u16 {
         let key_lc = key.to_ascii_lowercase();
@@ -176,6 +184,11 @@ impl GlobalDict {
 
     /// Intern a synthetic cause (e.g. `#tnt`, `#creeper`, `#explosion`, `#decay`, `#portal`).
     pub fn intern_cause(&mut self, name: &str) -> u32 {
+        if !name.bytes().any(|b| b.is_ascii_uppercase())
+            && let Some(&id) = self.actor_by_name.get(name)
+        {
+            return id;
+        }
         let key = name.to_ascii_lowercase();
         if let Some(&id) = self.actor_by_name.get(&key) {
             return id;

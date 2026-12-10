@@ -85,6 +85,8 @@ pub struct BlockLogConfig {
     pub segments_per_tick: usize,
     /// Max rollback/restore blocks allowed in one operation (safety guard).
     pub max_rollback_blocks: usize,
+    /// Max matching events retained in memory for a single `/co lookup` query.
+    pub max_lookup_results: usize,
 }
 
 impl Default for BlockLogConfig {
@@ -125,6 +127,7 @@ impl Default for BlockLogConfig {
             blocks_per_tick: 512,
             segments_per_tick: 2,
             max_rollback_blocks: 250_000,
+            max_lookup_results: 10_000,
         }
     }
 }
@@ -147,6 +150,7 @@ impl BlockLogConfig {
         self.blocks_per_tick = self.blocks_per_tick.clamp(64, 3_500);
         self.segments_per_tick = self.segments_per_tick.clamp(1, 16);
         self.max_rollback_blocks = self.max_rollback_blocks.clamp(1_000, 2_000_000);
+        self.max_lookup_results = self.max_lookup_results.clamp(100, 100_000);
         if self.default_radius < 0 {
             self.default_radius = 0;
         }
@@ -251,6 +255,7 @@ compression-level: 6
 blocks-per-tick: 512
 segments-per-tick: 2
 max-rollback-blocks: 250000
+max-lookup-results: 10000
 "#
         .to_string()
     }

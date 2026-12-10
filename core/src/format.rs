@@ -127,6 +127,30 @@ pub fn format_page(
     show_coords: bool,
     page_cmd_prefix: &str,
 ) -> Vec<String> {
+    format_page_with_cap(
+        header,
+        events,
+        page,
+        page_size,
+        now_sec,
+        show_coords,
+        page_cmd_prefix,
+        false,
+    )
+}
+
+/// Format a paginated lookup/inspect result, indicating when results were capped by `max-lookup-results`.
+#[allow(clippy::too_many_arguments)]
+pub fn format_page_with_cap(
+    header: &str,
+    events: &[ResolvedEvent],
+    page: usize,
+    page_size: usize,
+    now_sec: i64,
+    show_coords: bool,
+    page_cmd_prefix: &str,
+    truncated: bool,
+) -> Vec<String> {
     if events.is_empty() {
         return vec![format!("{PREFIX}<white>No data found.</white>")];
     }
@@ -143,7 +167,7 @@ pub fn format_page(
     for ev in &events[start..end] {
         lines.push(format_event_row(ev, now_sec, show_coords));
     }
-    if total_pages > 1 {
+    if total_pages > 1 || truncated {
         let prev = if cur > 1 {
             format!(
                 "<#31B0E6><click:run_command:'{page_cmd_prefix} {}'>[◀]</click></#31B0E6> ",
@@ -160,8 +184,9 @@ pub fn format_page(
         } else {
             " <dark_gray>[▶]</dark_gray>".to_string()
         };
+        let plus = if truncated { "+" } else { "" };
         lines.push(format!(
-            "<gray>Page {cur}/{total_pages} ({} results)</gray>  {prev}{next}",
+            "<gray>Page {cur}/{total_pages} ({}{plus} results)</gray>  {prev}{next}",
             events.len()
         ));
     }

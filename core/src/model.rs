@@ -67,6 +67,19 @@ impl ActionKind {
         matches!(self, Self::PlayerChat | Self::PlayerCommand | Self::SignText)
     }
 
+    /// True if `old_sym` or `new_sym` carries a meaningful block/item/entity symbol.
+    #[inline]
+    pub const fn has_symbols(self) -> bool {
+        !matches!(
+            self,
+            Self::PlayerChat
+                | Self::PlayerCommand
+                | Self::SignText
+                | Self::SessionLogin
+                | Self::SessionLogout
+        )
+    }
+
     /// True if this event mutates a block state in the world (eligible for rollback/restore).
     #[inline]
     pub const fn is_block_mutation(self) -> bool {

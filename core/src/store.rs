@@ -11,8 +11,8 @@ use crate::model::{ActionKind, RawEvent, ResolvedEvent};
 use crate::query::{LookupQuery, event_matches, segment_may_match};
 use crate::rollback_log::RollbackLedger;
 use crate::segment::{
-    Manifest, SegmentMeta, decode_segment, decode_wal_tolerant, encode_segment, encode_wal_frame,
-    rb_path, segment_path, wal_path,
+    Manifest, SegmentMeta, decode_segment, decode_wal_with_status, encode_segment,
+    encode_wal_frame, rb_path, segment_path, wal_path,
 };
 
 pub const DICT_FILE: &str = "dict.bin";
@@ -89,6 +89,9 @@ struct WorldHotState {
     wal_flushed_len: usize,
     /// Approximate on-disk size of `wal.bcp`.
     wal_bytes: u64,
+    /// True when `wal.bcp` had a torn tail or stale already-sealed frames on startup and
+    /// must be rewritten (not appended to) on the next flush.
+    wal_needs_rewrite: bool,
     /// Next event sequence ID to assign in this world.
     next_seq_id: u64,
     /// Next immutable segment sequence number to assign in this world.
@@ -135,8 +138,9 @@ pub struct PurgeReport {
 #[derive(Debug, Clone)]
 pub struct ScanJob {
     pub query: LookupQuery,
-    /// Candidate segments (newest first) whose Bloom filters & bounds matched `query`.
-    pending_segments: Vec<SegmentMeta>,
+    /// Candidate `(world_id, seq)` pairs (sorted oldest-to-newest so `pop()` visits newest first)
+    /// whose Bloom filters & bounds matched `query`. Avoids cloning per-segment Bloom buffers.
+    pending_segments: Vec<(u16, u32)>,
     /// Total candidate segments queued at start (for progress / stats).
     pub candidate_segments: usize,
     /// Total immutable segments skipped via Bloom / bounds pruning.
@@ -147,6 +151,8 @@ pub struct ScanJob {
     pub matches: Vec<ResolvedEvent>,
     /// Total count of matches (useful for `#count` or when `limit` truncates storage).
     pub total_matched: u64,
+    /// True if `query.limit` stopped collection before all matching events/segments were scanned.
+    pub truncated: bool,
     /// Set once hot buffers have been scanned.
     hot_scanned: bool,
 }
@@ -220,19 +226,27 @@ impl BlockLogStore {
             if let Some(wal_bytes) = backend.read_file(&wal_path(w.id)) {
                 let wal_len = wal_bytes.len() as u64;
                 let max_sealed = max_sealed_seq_by_world.get(&w.id).copied().unwrap_or(0);
-                let mut replayed = decode_wal_tolerant(&wal_bytes);
+                let (mut replayed, had_trailing_garbage) = decode_wal_with_status(&wal_bytes);
+                let raw_replayed_len = replayed.len();
                 // Deduplicate any WAL events already persisted inside a sealed segment
                 // (e.g., if a crash occurred after writing manifest.bin but before unlinking wal.bcp).
                 if max_sealed > 0 {
                     replayed.retain(|e| e.seq_id > max_sealed);
                 }
+                let had_stale_events = replayed.len() < raw_replayed_len;
+                let needs_rewrite = had_trailing_garbage || had_stale_events || (replayed.is_empty() && wal_len > 0);
                 if !replayed.is_empty() {
                     let entry = hot.entry(w.id).or_default();
                     let max_id = replayed.iter().map(|e| e.seq_id).max().unwrap_or(0);
                     entry.next_seq_id = entry.next_seq_id.max(max_id.saturating_add(1));
                     entry.wal_flushed_len = replayed.len();
                     entry.wal_bytes = wal_len;
+                    entry.wal_needs_rewrite = needs_rewrite;
                     entry.events = replayed;
+                } else if needs_rewrite {
+                    let entry = hot.entry(w.id).or_default();
+                    entry.wal_bytes = wal_len;
+                    entry.wal_needs_rewrite = true;
                 }
             }
         }
@@ -298,7 +312,22 @@ impl BlockLogStore {
             self.dict.clear_dirty();
         }
         for (&wid, entry) in &mut self.hot {
-            if entry.wal_flushed_len < entry.events.len() {
+            if entry.wal_needs_rewrite {
+                let new_events = entry.events.len().saturating_sub(entry.wal_flushed_len);
+                if entry.events.is_empty() {
+                    backend.remove_file(&wal_path(wid));
+                    entry.wal_flushed_len = 0;
+                    entry.wal_bytes = 0;
+                } else {
+                    let frame = encode_wal_frame(&entry.events);
+                    let new_len = frame.len() as u64;
+                    backend.write_file(&wal_path(wid), frame)?;
+                    entry.wal_flushed_len = entry.events.len();
+                    entry.wal_bytes = new_len;
+                }
+                entry.wal_needs_rewrite = false;
+                flushed_events += new_events;
+            } else if entry.wal_flushed_len < entry.events.len() {
                 let slice = &entry.events[entry.wal_flushed_len..];
                 let frame = encode_wal_frame(slice);
                 if !frame.is_empty() {
@@ -351,8 +380,12 @@ impl BlockLogStore {
         backend.write_file(&path, bytes)?;
         entry.next_seg_seq = seq.saturating_add(1);
         entry.events.clear();
+        if entry.events.capacity() > self.config.segment_target_events.saturating_mul(2) {
+            entry.events.shrink_to(self.config.segment_target_events);
+        }
         entry.wal_flushed_len = 0;
         entry.wal_bytes = 0;
+        entry.wal_needs_rewrite = false;
         self.segments.push(meta.clone());
         self.manifest_dirty = true;
 
@@ -390,26 +423,31 @@ impl BlockLogStore {
 
     /// Begin an incremental scan job (newest events first).
     pub fn start_scan(&self, query: LookupQuery) -> ScanJob {
-        let mut candidates: Vec<SegmentMeta> = Vec::new();
+        let mut candidates: Vec<(i64, u64, u16, u32)> = Vec::new();
         let mut pruned = 0usize;
         for seg in &self.segments {
             if segment_may_match(seg, &query) {
-                candidates.push(seg.clone());
+                candidates.push((seg.max_time, seg.last_seq_id, seg.world_id, seg.seq));
             } else {
                 pruned += 1;
             }
         }
-        // Sort newest-first so `pop()` from the end visits newest segments first.
-        candidates.sort_by_key(|s| (s.max_time, s.last_seq_id));
-        let candidate_segments = candidates.len();
+        // Sort ascending by `(max_time, last_seq_id)` so `pop()` from the end visits newest first.
+        candidates.sort_unstable_by_key(|&(max_time, last_seq_id, _, _)| (max_time, last_seq_id));
+        let pending_segments: Vec<(u16, u32)> = candidates
+            .into_iter()
+            .map(|(_, _, world_id, seq)| (world_id, seq))
+            .collect();
+        let candidate_segments = pending_segments.len();
         ScanJob {
             query,
-            pending_segments: candidates,
+            pending_segments,
             candidate_segments,
             pruned_segments: pruned,
             scanned_segments: 0,
             matches: Vec::new(),
             total_matched: 0,
+            truncated: false,
             hot_scanned: false,
         }
     }
@@ -444,6 +482,8 @@ impl BlockLogStore {
                                 let capped = job.query.limit.is_some_and(|l| job.matches.len() >= l);
                                 if !capped {
                                     job.matches.push(self.resolve(wid, ev));
+                                } else {
+                                    job.truncated = true;
                                 }
                             }
                         }
@@ -458,26 +498,31 @@ impl BlockLogStore {
                 && !job.query.count_only
                 && job.matches.len() >= limit
             {
+                if !job.pending_segments.is_empty() {
+                    job.truncated = true;
+                }
                 job.pending_segments.clear();
                 break;
             }
-            let Some(meta) = job.pending_segments.pop() else {
+            let Some((world_id, seq)) = job.pending_segments.pop() else {
                 break;
             };
             job.scanned_segments += 1;
-            let Some(bytes) = backend.read_file(&meta.file_path()) else {
+            let Some(bytes) = backend.read_file(&segment_path(world_id, seq)) else {
                 continue;
             };
             let Ok((_, events)) = decode_segment(&bytes) else {
                 continue;
             };
             for ev in events.iter().rev() {
-                if event_matches(meta.world_id, ev, &job.query) {
+                if event_matches(world_id, ev, &job.query) {
                     job.total_matched += 1;
                     if !job.query.count_only {
                         let capped = job.query.limit.is_some_and(|l| job.matches.len() >= l);
                         if !capped {
-                            job.matches.push(self.resolve(meta.world_id, ev));
+                            job.matches.push(self.resolve(world_id, ev));
+                        } else {
+                            job.truncated = true;
                         }
                     }
                 }
@@ -610,8 +655,10 @@ impl BlockLogStore {
                     let old_wal = st.wal_bytes;
                     if st.events.is_empty() {
                         backend.remove_file(&wal_path(wid));
+                        st.events.shrink_to_fit();
                         st.wal_flushed_len = 0;
                         st.wal_bytes = 0;
+                        st.wal_needs_rewrite = false;
                         report.bytes_freed += old_wal;
                     } else {
                         let frame = encode_wal_frame(&st.events);
@@ -619,6 +666,7 @@ impl BlockLogStore {
                         backend.write_file(&wal_path(wid), frame)?;
                         st.wal_flushed_len = st.events.len();
                         st.wal_bytes = new_len;
+                        st.wal_needs_rewrite = false;
                         report.bytes_freed += old_wal.saturating_sub(new_len);
                     }
                 }

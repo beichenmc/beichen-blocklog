@@ -491,3 +491,160 @@ fn decoders_reject_corrupted_and_oversized_headers_without_panicking() {
     bytes[body_len..].copy_from_slice(&new_crc.to_le_bytes());
     assert!(decode_segment(&bytes).is_err());
 }
+
+#[test]
+fn wal_rewrites_cleanly_after_torn_tail_so_subsequent_appends_survive_restart() {
+    let mut backend = MemFileBackend::default();
+    let cfg = BlockLogConfig::default();
+    let mut store = BlockLogStore::open(&backend, cfg.clone());
+    let wid = store.dict.intern_world("minecraft:overworld", "world");
+    let alice = store.dict.intern_cause("Alice");
+    let stone = store.dict.intern_symbol("minecraft:stone");
+
+    // 1. Write 3 events and flush to WAL.
+    for i in 0..3 {
+        store.record(wid, 1_700_000_000 + i, alice, i as i32, 64, 0, ActionKind::BlockBreak, stone, AIR_SYMBOL_ID, 0, String::new());
+    }
+    store.flush_wal(&mut backend).unwrap();
+
+    // 2. Simulate crash leaving torn bytes at the end of wal.bcp.
+    backend.append_file(&wal_path(wid), b"BCPW\x50\x00\x00\x00torn_tail").unwrap();
+
+    // 3. Reopen, record 2 more events, and flush WAL (must rewrite, not append behind torn tail).
+    let mut reopened = BlockLogStore::open(&backend, cfg.clone());
+    assert_eq!(reopened.stats().total_events, 3);
+    for i in 3..5 {
+        reopened.record(wid, 1_700_000_000 + i, alice, i as i32, 64, 0, ActionKind::BlockBreak, stone, AIR_SYMBOL_ID, 0, String::new());
+    }
+    reopened.flush_wal(&mut backend).unwrap();
+
+    // 4. Reopen a second time — all 5 events must survive!
+    let reopened2 = BlockLogStore::open(&backend, cfg.clone());
+    assert_eq!(reopened2.stats().total_events, 5);
+    assert_eq!(reopened2.stats().hot_events, 5);
+
+    // 5. Stale WAL containing only already-sealed events must be removed on next flush_wal.
+    let stale_wal = backend.read_file(&wal_path(wid)).unwrap();
+    let mut store3 = reopened2;
+    store3.seal_world(&mut backend, wid).unwrap();
+    backend.write_file(&wal_path(wid), stale_wal).unwrap();
+    let mut store4 = BlockLogStore::open(&backend, cfg);
+    assert_eq!(store4.stats().total_events, 5);
+    assert_eq!(store4.stats().hot_events, 0);
+    store4.flush_wal(&mut backend).unwrap();
+    assert!(backend.read_file(&wal_path(wid)).is_none());
+}
+
+#[test]
+fn lookup_result_cap_sets_truncated_flag_and_bounds_memory() {
+    use blocklog_core::format::format_page_with_cap;
+
+    let mut backend = MemFileBackend::default();
+    let mut cfg = BlockLogConfig::default();
+    cfg.max_lookup_results = 100;
+    cfg.clamp();
+
+    let mut store = BlockLogStore::open(&backend, cfg.clone());
+    let wid = store.dict.intern_world("minecraft:overworld", "world");
+    let alice = store.dict.intern_cause("Alice");
+    let stone = store.dict.intern_symbol("minecraft:stone");
+
+    // 250 events split across 2 sealed segments + hot tail.
+    for i in 0..250 {
+        store.record(
+            wid,
+            1_700_000_000 + i,
+            alice,
+            i as i32,
+            64,
+            0,
+            ActionKind::BlockBreak,
+            stone,
+            AIR_SYMBOL_ID,
+            0,
+            String::new(),
+        );
+        if i == 99 || i == 199 {
+            store.seal_world(&mut backend, wid).unwrap();
+        }
+    }
+
+    let now = 1_700_001_000;
+    let args: Vec<String> = ["t:1h", "r:#global"].iter().map(|s| (*s).to_string()).collect();
+    let q = parse_query(&args, None, &store.dict, &cfg, now, QueryMode::Lookup).unwrap();
+    assert_eq!(q.limit, Some(100));
+
+    let job = store.query_sync(&backend, q);
+    assert_eq!(job.matches.len(), 100);
+    assert!(job.truncated);
+    // Newest events first.
+    assert_eq!(job.matches[0].time_sec, 1_700_000_249);
+
+    let page = format_page_with_cap("Lookup", &job.matches, 1, 7, now, true, "/co l", job.truncated);
+    assert!(page.last().unwrap().contains("100+ results"));
+
+    // `#count` must NOT cap and must count all 250 events without storing ResolvedEvents.
+    let count_args: Vec<String> = ["t:1h", "r:#global", "#count"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let q_count = parse_query(&count_args, None, &store.dict, &cfg, now, QueryMode::Lookup).unwrap();
+    assert_eq!(q_count.limit, None);
+    let count_job = store.query_sync(&backend, q_count);
+    assert_eq!(count_job.total_matched, 250);
+    assert!(count_job.matches.is_empty());
+    assert!(!count_job.truncated);
+}
+
+#[test]
+fn cube_radius_extreme_coords_and_symbol_filter_excludes_chat_events() {
+    let mut backend = MemFileBackend::default();
+    let cfg = BlockLogConfig::default();
+    let mut store = BlockLogStore::open(&backend, cfg.clone());
+    let wid = store.dict.intern_world("minecraft:overworld", "world");
+    let alice = store.dict.intern_cause("Alice");
+    let tnt1 = store.dict.intern_cause("#tnt");
+    let tnt2 = store.dict.intern_cause("#TNT");
+    assert_eq!(tnt1, tnt2);
+    let stone = store.dict.intern_symbol("minecraft:stone");
+
+    let now = 1_700_001_000;
+    // Event at extreme negative coordinate + chat event at origin.
+    store.record(wid, now - 10, alice, i32::MIN + 5, 64, 0, ActionKind::BlockBreak, stone, AIR_SYMBOL_ID, 0, String::new());
+    store.record(wid, now - 5, alice, 0, 64, 0, ActionKind::PlayerChat, 0, 0, 0, "hello".into());
+    store.record(wid, now - 4, alice, 0, 64, 0, ActionKind::SessionLogin, 0, 0, 0, String::new());
+    store.seal_world(&mut backend, wid).unwrap();
+
+    // CubeRadius at extreme positive coordinate must not overflow i32 subtraction.
+    let origin = QueryOrigin { world_id: Some(wid), x: i32::MAX - 5, y: 64, z: 0 };
+    let args: Vec<String> = ["t:1h", "r:10"].iter().map(|s| (*s).to_string()).collect();
+    let q = parse_query(&args, Some(&origin), &store.dict, &cfg, now, QueryMode::Lookup).unwrap();
+    let job = store.query_sync(&backend, q);
+    assert!(job.matches.is_empty());
+
+    // `i:air` must NOT match PlayerChat or SessionLogin (which carry no symbols).
+    let air_args: Vec<String> = ["t:1h", "r:#global", "i:air"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let q_air = parse_query(&air_args, None, &store.dict, &cfg, now, QueryMode::Lookup).unwrap();
+    let air_job = store.query_sync(&backend, q_air);
+    assert_eq!(air_job.matches.len(), 1);
+    assert_eq!(air_job.matches[0].kind, ActionKind::BlockBreak);
+
+    // `e:air` must NOT exclude PlayerChat.
+    let ex_air_args: Vec<String> = ["t:1h", "r:#global", "a:chat", "e:air"]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let q_ex = parse_query(&ex_air_args, None, &store.dict, &cfg, now, QueryMode::Lookup).unwrap();
+    let ex_job = store.query_sync(&backend, q_ex);
+    assert_eq!(ex_job.matches.len(), 1);
+    assert_eq!(ex_job.matches[0].kind, ActionKind::PlayerChat);
+
+    // Purge must reject time ranges (`t:2h-1h`).
+    let bad_purge: Vec<String> = ["t:2h-1h"].iter().map(|s| (*s).to_string()).collect();
+    assert!(parse_query(&bad_purge, None, &store.dict, &cfg, now, QueryMode::Purge).is_err());
+    let good_purge: Vec<String> = ["t:30d"].iter().map(|s| (*s).to_string()).collect();
+    assert!(parse_query(&good_purge, None, &store.dict, &cfg, now, QueryMode::Purge).is_ok());
+}

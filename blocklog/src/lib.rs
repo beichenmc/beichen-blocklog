@@ -34,7 +34,7 @@ use beichen_plugin_bindings::bindings::beichenmc::plugin::{
 use blocklog_core::config::BlockLogConfig;
 use blocklog_core::dict::AIR_SYMBOL_ID;
 use blocklog_core::format::{
-    PREFIX, escape_mm, format_help, format_page, format_purge, format_status,
+    PREFIX, escape_mm, format_help, format_page_with_cap, format_purge, format_status,
 };
 use blocklog_core::model::{ActionKind, ResolvedEvent};
 use blocklog_core::query::{
@@ -46,6 +46,8 @@ use uuid::Uuid;
 
 const CONFIG_FILE: &str = "config.yml";
 const COMMANDS: &[&str] = &["co", "core", "coreprotect"];
+const MAX_CACHED_LOOKUPS: usize = 32;
+const MAX_CACHED_UNDOS: usize = 16;
 
 // ---------------------------------------------------------------------------
 // Host storage adapter
@@ -135,6 +137,7 @@ struct CachedLookup {
     events: Vec<ResolvedEvent>,
     show_coords: bool,
     page_cmd_prefix: String,
+    truncated: bool,
 }
 
 #[derive(Clone)]
@@ -432,7 +435,50 @@ impl Runtime {
     }
 
     fn sync_inv_listener(&self) {
-        events::set_listening(EventKind::InventoryChanged, !self.open_containers.is_empty());
+        events::set_listening(
+            EventKind::InventoryChanged,
+            self.store.config.item_transactions && !self.open_containers.is_empty(),
+        );
+    }
+
+    /// Mute event kinds whose config toggles are disabled so the host skips FFI dispatch entirely.
+    fn sync_config_listeners(&self) {
+        let cfg = &self.store.config;
+        events::set_listening(EventKind::LeavesDecay, cfg.leaf_decay);
+        events::set_listening(EventKind::PortalCreate, cfg.portals);
+        events::set_listening(EventKind::Explode, cfg.explosions);
+        events::set_listening(EventKind::EntityDeath, cfg.entity_kills);
+        events::set_listening(EventKind::PlayerDeath, cfg.entity_kills);
+        events::set_listening(EventKind::AsyncChat, cfg.player_messages);
+        events::set_listening(EventKind::PlayerCommandPreprocess, cfg.player_commands);
+        events::set_listening(EventKind::ContainerOpen, cfg.item_transactions);
+        events::set_listening(EventKind::MenuClose, cfg.item_transactions);
+        events::set_listening(EventKind::DropItem, cfg.item_drops || cfg.item_transactions);
+        events::set_listening(
+            EventKind::PickupItem,
+            cfg.item_pickups || cfg.item_transactions,
+        );
+        self.sync_inv_listener();
+    }
+
+    fn store_last_lookup(&mut self, key: String, lookup: CachedLookup) {
+        if !self.last_lookup.contains_key(&key)
+            && self.last_lookup.len() >= MAX_CACHED_LOOKUPS
+            && let Some(evict_key) = self.last_lookup.keys().next().cloned()
+        {
+            self.last_lookup.remove(&evict_key);
+        }
+        self.last_lookup.insert(key, lookup);
+    }
+
+    fn store_last_undo(&mut self, key: String, batch: UndoBatch) {
+        if !self.last_undo.contains_key(&key)
+            && self.last_undo.len() >= MAX_CACHED_UNDOS
+            && let Some(evict_key) = self.last_undo.keys().next().cloned()
+        {
+            self.last_undo.remove(&evict_key);
+        }
+        self.last_undo.insert(key, batch);
     }
 
     fn tracked_and_skipped_world_counts(&self) -> (usize, usize) {
@@ -503,7 +549,7 @@ impl Runtime {
                     );
                     return;
                 }
-                let lines = format_page(
+                let lines = format_page_with_cap(
                     &header,
                     &scan.matches,
                     scan.query.page,
@@ -511,15 +557,17 @@ impl Runtime {
                     ts,
                     show_coords,
                     &page_cmd_prefix,
+                    scan.truncated,
                 );
                 send_lines(&target, &lines);
-                self.last_lookup.insert(
+                self.store_last_lookup(
                     owner.key().to_string(),
                     CachedLookup {
                         header,
                         events: scan.matches,
                         show_coords,
                         page_cmd_prefix,
+                        truncated: scan.truncated,
                     },
                 );
             }
@@ -614,12 +662,15 @@ impl Runtime {
             }
         }
 
-        if by_pos.len() > self.store.config.max_rollback_blocks {
+        let total_changes = by_pos.len().saturating_add(entity_respawns.len());
+        if total_changes > self.store.config.max_rollback_blocks {
             send_mm(
                 &target,
                 &format!(
-                    "{PREFIX}<red>{label} affects {} blocks, exceeding max-rollback-blocks ({}). Narrow r:/t:/u:.</red>",
+                    "{PREFIX}<red>{label} affects {} changes ({} blocks, {} entities), exceeding max-rollback-blocks ({}). Narrow r:/t:/u:.</red>",
+                    total_changes,
                     by_pos.len(),
+                    entity_respawns.len(),
                     self.store.config.max_rollback_blocks
                 ),
             );
@@ -748,8 +799,7 @@ impl Runtime {
             }
         }
 
-        self.last_undo
-            .insert(owner.key().to_string(), undo_batch.clone());
+        self.store_last_undo(owner.key().to_string(), undo_batch.clone());
 
         if !*silent {
             let elapsed_ms = (clock::now_millis() - *started_ms).max(0);
@@ -932,6 +982,7 @@ fn handle_command(sender: CommandSender, args: Vec<String>) {
             rt.store.config = BlockLogConfig::parse_yaml(&cfg_text);
             rt.worlds.clear();
             rt.refresh_worlds();
+            rt.sync_config_listeners();
             send_mm(&target, &format!("{PREFIX}<white>Configuration reloaded.</white>"));
         }
         "compact" => {
@@ -969,7 +1020,7 @@ fn handle_command(sender: CommandSender, args: Vec<String>) {
             {
                 let owner_key = sender_owner(&sender).key().to_string();
                 if let Some(cached) = rt.last_lookup.get(&owner_key) {
-                    let lines = format_page(
+                    let lines = format_page_with_cap(
                         &cached.header,
                         &cached.events,
                         page,
@@ -977,6 +1028,7 @@ fn handle_command(sender: CommandSender, args: Vec<String>) {
                         now_sec(),
                         cached.show_coords,
                         &cached.page_cmd_prefix,
+                        cached.truncated,
                     );
                     send_lines(&target, &lines);
                     return;
@@ -1161,8 +1213,14 @@ fn handle_command(sender: CommandSender, args: Vec<String>) {
             };
             let dur_label = rest
                 .iter()
-                .find(|a| a.to_ascii_lowercase().starts_with("t:"))
-                .map(|s| s[2..].to_string())
+                .find_map(|a| {
+                    let (k, v) = a.split_once(':')?;
+                    if k.eq_ignore_ascii_case("t") || k.eq_ignore_ascii_case("time") {
+                        Some(v.trim().to_string())
+                    } else {
+                        None
+                    }
+                })
                 .unwrap_or_else(|| "cutoff".to_string());
             let mut backend = WasmStorageBackend;
             match rt.store.purge(&mut backend, cutoff, wfilter, q.optimize) {
@@ -1305,6 +1363,7 @@ impl Guest for BlockLogPlugin {
             hk_seconds: 0,
         };
         rt.refresh_worlds();
+        rt.sync_config_listeners();
 
         // Seed online players in case of hot-reload.
         let ts = now_sec();
@@ -1464,6 +1523,7 @@ impl Guest for BlockLogPlugin {
             }
             Event::PlayerQuit(ev) if handler == rt.handlers.log_quit => {
                 rt.inspectors.remove(&ev.player);
+                rt.last_lookup.remove(&ev.player);
                 if rt.open_containers.remove(&ev.player).is_some() {
                     rt.sync_inv_listener();
                 }
@@ -1974,39 +2034,230 @@ impl Guest for BlockLogPlugin {
         }
         if args.len() <= 1 {
             let prefix = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_default();
-            let subs = [
-                ("inspect", "coreprotect.inspect"),
-                ("lookup", "coreprotect.lookup"),
-                ("rollback", "coreprotect.rollback"),
-                ("restore", "coreprotect.restore"),
-                ("undo", "coreprotect.rollback"),
-                ("near", "coreprotect.lookup"),
-                ("purge", "coreprotect.purge"),
-                ("status", "coreprotect.status"),
-                ("compact", "coreprotect.purge"),
-                ("reload", "coreprotect.reload"),
-                ("teleport", "coreprotect.teleport"),
-                ("help", "coreprotect.help"),
+            let subs: &[(&str, bool)] = &[
+                ("inspect", has_perm(&sender, "coreprotect.inspect")),
+                ("lookup", has_perm(&sender, "coreprotect.lookup")),
+                ("rollback", has_perm(&sender, "coreprotect.rollback")),
+                ("restore", has_perm(&sender, "coreprotect.restore")),
+                (
+                    "undo",
+                    has_perm(&sender, "coreprotect.rollback")
+                        || has_perm(&sender, "coreprotect.restore"),
+                ),
+                ("near", has_perm(&sender, "coreprotect.lookup")),
+                ("purge", has_perm(&sender, "coreprotect.purge")),
+                ("status", has_perm(&sender, "coreprotect.status")),
+                ("compact", has_perm(&sender, "coreprotect.purge")),
+                ("reload", has_perm(&sender, "coreprotect.reload")),
+                ("teleport", has_perm(&sender, "coreprotect.teleport")),
+                ("help", has_perm(&sender, "coreprotect.help")),
             ];
             return subs
-                .into_iter()
-                .filter(|(s, perm)| s.starts_with(&prefix) && has_perm(&sender, perm))
-                .map(|(s, _)| s.to_string())
+                .iter()
+                .filter(|(s, allowed)| *allowed && s.starts_with(&prefix))
+                .map(|(s, _)| (*s).to_string())
                 .collect();
         }
         let sub = args[0].to_ascii_lowercase();
-        let cur = args.last().cloned().unwrap_or_default().to_ascii_lowercase();
-        if matches!(sub.as_str(), "lookup" | "l" | "rollback" | "rb" | "restore" | "rs" | "purge") {
-            let candidates = [
-                "u:", "t:", "r:", "a:", "i:", "e:", "w:", "r:#global", "r:#world", "#preview",
-                "#silent", "#count", "#optimize", "a:block", "a:+block", "a:-block", "a:container",
-                "a:click", "a:chat", "a:command", "a:session", "a:kill", "a:explosion",
-            ];
-            return candidates
-                .into_iter()
-                .filter(|c| c.starts_with(&cur))
-                .map(str::to_string)
-                .collect();
+        let cur_raw = args.last().cloned().unwrap_or_default();
+        let cur = cur_raw.to_ascii_lowercase();
+
+        let guard = RUNTIME.lock();
+        let Some(rt) = guard.as_ref() else {
+            return Vec::new();
+        };
+
+        if matches!(sub.as_str(), "teleport" | "tp") {
+            if args.len() == 2 && has_perm(&sender, "coreprotect.teleport") {
+                return rt
+                    .store
+                    .dict
+                    .worlds()
+                    .iter()
+                    .map(|w| w.name.clone())
+                    .filter(|n| n.to_ascii_lowercase().starts_with(&cur))
+                    .take(25)
+                    .collect();
+            }
+            return Vec::new();
+        }
+
+        if matches!(
+            sub.as_str(),
+            "lookup" | "l" | "rollback" | "rb" | "restore" | "rs" | "purge"
+        ) {
+            // Context-specific value completions for `key:prefix`.
+            if let Some((key, val)) = cur_raw.split_once(':') {
+                let key_lc = key.to_ascii_lowercase();
+                let val_lc = val.to_ascii_lowercase();
+                // Support comma-separated lists like `a:+block,-con...` or `u:Alice,Bo...`.
+                let (list_prefix, last_part) = match val.rsplit_once(',') {
+                    Some((head, tail)) => (format!("{key}:{head},"), tail.to_ascii_lowercase()),
+                    None => (format!("{key}:"), val_lc),
+                };
+
+                match key_lc.as_str() {
+                    "a" | "action" | "actions" => {
+                        const ACTIONS: &[&str] = &[
+                            "block",
+                            "+block",
+                            "-block",
+                            "container",
+                            "+container",
+                            "-container",
+                            "item",
+                            "+item",
+                            "-item",
+                            "click",
+                            "chat",
+                            "command",
+                            "session",
+                            "+session",
+                            "-session",
+                            "kill",
+                            "explosion",
+                            "decay",
+                            "sign",
+                            "portal",
+                        ];
+                        return ACTIONS
+                            .iter()
+                            .filter(|a| a.starts_with(&last_part))
+                            .map(|a| format!("{list_prefix}{a}"))
+                            .take(25)
+                            .collect();
+                    }
+                    "t" | "time" => {
+                        const DURATIONS: &[&str] = &["10m", "30m", "1h", "6h", "12h", "1d", "7d", "30d"];
+                        return DURATIONS
+                            .iter()
+                            .filter(|d| d.starts_with(&last_part))
+                            .map(|d| format!("{list_prefix}{d}"))
+                            .collect();
+                    }
+                    "w" | "world" => {
+                        return rt
+                            .store
+                            .dict
+                            .worlds()
+                            .iter()
+                            .map(|w| w.name.as_str())
+                            .filter(|n| n.to_ascii_lowercase().starts_with(&last_part))
+                            .map(|n| format!("{list_prefix}{n}"))
+                            .take(25)
+                            .collect();
+                    }
+                    "r" | "radius" => {
+                        let mut out: Vec<String> = ["#global", "#world", "5", "10", "25", "50"]
+                            .into_iter()
+                            .filter(|r| r.starts_with(&last_part))
+                            .map(|r| format!("{list_prefix}{r}"))
+                            .collect();
+                        for w in rt.store.dict.worlds() {
+                            if out.len() >= 25 {
+                                break;
+                            }
+                            if w.name.to_ascii_lowercase().starts_with(&last_part) {
+                                out.push(format!("{list_prefix}{}", w.name));
+                            }
+                        }
+                        return out;
+                    }
+                    "u" | "user" | "users" => {
+                        let mut seen: HashSet<String> = HashSet::new();
+                        let mut out: Vec<String> = Vec::new();
+                        for p in server::online_players() {
+                            if out.len() >= 25 {
+                                break;
+                            }
+                            if p.name.to_ascii_lowercase().starts_with(&last_part)
+                                && seen.insert(p.name.to_ascii_lowercase())
+                            {
+                                out.push(format!("{list_prefix}{}", p.name));
+                            }
+                        }
+                        for cause in ["#tnt", "#creeper", "#explosion", "#decay", "#portal"] {
+                            if out.len() >= 25 {
+                                break;
+                            }
+                            if cause.starts_with(&last_part) && seen.insert(cause.to_string()) {
+                                out.push(format!("{list_prefix}{cause}"));
+                            }
+                        }
+                        for a in rt.store.dict.actors() {
+                            if out.len() >= 25 {
+                                break;
+                            }
+                            let name_lc = a.name.to_ascii_lowercase();
+                            if name_lc.starts_with(&last_part) && seen.insert(name_lc) {
+                                out.push(format!("{list_prefix}{}", a.name));
+                            }
+                        }
+                        return out;
+                    }
+                    "i" | "include" | "b" | "block" | "blocks" | "e" | "exclude" => {
+                        let mut seen: HashSet<String> = HashSet::new();
+                        let mut out: Vec<String> = Vec::new();
+                        for sym in rt.store.dict.symbols() {
+                            if out.len() >= 25 {
+                                break;
+                            }
+                            let short = blocklog_core::dict::GlobalDict::short_symbol(sym);
+                            let short_lc = short.to_ascii_lowercase();
+                            if short_lc.starts_with(&last_part) && seen.insert(short_lc) {
+                                out.push(format!("{list_prefix}{short}"));
+                            }
+                        }
+                        if matches!(key_lc.as_str(), "e" | "exclude") {
+                            for p in server::online_players() {
+                                if out.len() >= 25 {
+                                    break;
+                                }
+                                let n_lc = p.name.to_ascii_lowercase();
+                                if n_lc.starts_with(&last_part) && seen.insert(n_lc) {
+                                    out.push(format!("{list_prefix}{}", p.name));
+                                }
+                            }
+                        }
+                        return out;
+                    }
+                    _ => {}
+                }
+            }
+
+            let mut out: Vec<String> = Vec::new();
+            // Suggest page numbers when flipping pages on `/co l <page>`.
+            if matches!(sub.as_str(), "lookup" | "l") && args.len() == 2 {
+                let owner_key = sender_owner(&sender).key().to_string();
+                if let Some(cached) = rt.last_lookup.get(&owner_key) {
+                    let per_page = rt.store.config.page_size.max(1);
+                    let total_pages = cached.events.len().div_ceil(per_page);
+                    for p in 1..=total_pages.min(10) {
+                        let ps = p.to_string();
+                        if ps.starts_with(&cur) {
+                            out.push(ps);
+                        }
+                    }
+                }
+            }
+
+            let candidates: &[&str] = if sub == "purge" {
+                &["t:", "w:", "#optimize"]
+            } else if matches!(sub.as_str(), "rollback" | "rb" | "restore" | "rs") {
+                &[
+                    "u:", "t:", "r:", "a:", "i:", "e:", "w:", "#preview", "#silent", "#verbose",
+                ]
+            } else {
+                &[
+                    "u:", "t:", "r:", "a:", "i:", "e:", "w:", "p:", "#count", "#verbose",
+                ]
+            };
+            for c in candidates {
+                if c.starts_with(&cur) {
+                    out.push((*c).to_string());
+                }
+            }
+            return out;
         }
         Vec::new()
     }

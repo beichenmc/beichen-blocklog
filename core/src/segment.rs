@@ -180,8 +180,10 @@ pub fn encode_segment(
         let (cx, cz) = block_to_chunk(ev.x, ev.z);
         chunks.insert(chunk_key(cx, cz));
         actors.insert(ev.actor_id);
-        symbols.insert(ev.old_sym);
-        symbols.insert(ev.new_sym);
+        if ev.kind.has_symbols() {
+            symbols.insert(ev.old_sym);
+            symbols.insert(ev.new_sym);
+        }
     }
 
     let mut chunk_bloom = AdaptiveBloom::sized_for(chunks.len(), 64, 4096, 4);
@@ -539,6 +541,15 @@ pub fn encode_wal_frame(events: &[RawEvent]) -> Vec<u8> {
 
 /// Replay all complete, CRC-valid WAL frames; gracefully stops at any truncated tail.
 pub fn decode_wal_tolerant(data: &[u8]) -> Vec<RawEvent> {
+    decode_wal_with_status(data).0
+}
+
+/// Replay all complete, CRC-valid WAL frames and report whether trailing truncated or
+/// corrupted bytes were encountered (`had_trailing_garbage == true`).
+///
+/// When `had_trailing_garbage` is true, the caller must rewrite (not append to) `wal.bcp`
+/// on the next flush so newly appended frames are never stranded behind torn bytes.
+pub fn decode_wal_with_status(data: &[u8]) -> (Vec<RawEvent>, bool) {
     let mut out = Vec::new();
     let mut c = 0usize;
     while 12 <= data.len().saturating_sub(c) {
@@ -562,7 +573,8 @@ pub fn decode_wal_tolerant(data: &[u8]) -> Vec<RawEvent> {
         }
         c += 12 + len;
     }
-    out
+    let had_trailing_garbage = c < data.len();
+    (out, had_trailing_garbage)
 }
 
 fn decode_wal_payload(p: &[u8]) -> Result<Vec<RawEvent>, String> {

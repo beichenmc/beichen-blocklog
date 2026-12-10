@@ -252,6 +252,9 @@ pub fn parse_query(
     if mode == QueryMode::Purge && time_from.is_none() {
         return Err("Please specify a cutoff duration (e.g. /co purge t:30d).".into());
     }
+    if mode == QueryMode::Purge && time_to.is_some() {
+        return Err("Purge expects a single cutoff duration (e.g. t:30d), not a time range.".into());
+    }
     if mode == QueryMode::Lookup && time_from.is_none() && cfg.default_lookup_time_secs > 0 {
         time_from = Some(now_sec.saturating_sub(cfg.default_lookup_time_secs));
     }
@@ -356,6 +359,18 @@ pub fn parse_query(
         }
     }
 
+    let limit = if count_only {
+        None
+    } else {
+        match mode {
+            QueryMode::Lookup => Some(cfg.max_lookup_results),
+            QueryMode::Rollback | QueryMode::Restore => {
+                Some(cfg.max_rollback_blocks.saturating_mul(4).max(10_000))
+            }
+            QueryMode::Purge => None,
+        }
+    };
+
     Ok(LookupQuery {
         spatial,
         time_from,
@@ -374,7 +389,7 @@ pub fn parse_query(
         verbose,
         count_only,
         optimize,
-        limit: None,
+        limit,
     })
 }
 
@@ -683,10 +698,11 @@ pub fn event_matches(world_id: u16, ev: &RawEvent, query: &LookupQuery) -> bool 
             cz,
             radius,
         } => {
+            let r = radius.max(0) as u32;
             if world_id != wid
-                || (ev.x - cx).abs() > radius
-                || (ev.y - cy).abs() > radius
-                || (ev.z - cz).abs() > radius
+                || ev.x.abs_diff(cx) > r
+                || ev.y.abs_diff(cy) > r
+                || ev.z.abs_diff(cz) > r
             {
                 return false;
             }
@@ -701,13 +717,16 @@ pub fn event_matches(world_id: u16, ev: &RawEvent, query: &LookupQuery) -> bool 
     }
 
     if !query.include_symbols.is_empty() {
+        if !ev.kind.has_symbols() {
+            return false;
+        }
         let matched = query.include_symbols.contains(&ev.old_sym)
             || query.include_symbols.contains(&ev.new_sym);
         if !matched {
             return false;
         }
     }
-    if !query.exclude_symbols.is_empty() {
+    if !query.exclude_symbols.is_empty() && ev.kind.has_symbols() {
         let excluded = match ev.kind {
             ActionKind::BlockPlace | ActionKind::PortalCreate => {
                 query.exclude_symbols.contains(&ev.new_sym)
