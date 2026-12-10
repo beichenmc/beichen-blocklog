@@ -124,6 +124,9 @@ struct OpenContainer {
     container_sym: u32,
     /// Item ID -> total count across player's 46 slots + cursor, kept in sync via InventoryChanged.
     baseline_counts: HashMap<String, i64>,
+    /// Last observed item carried on the cursor `(item_id, count)` so cursor pickups/placements
+    /// inside the player's own inventory are not misattributed to the open container.
+    cursor_item: Option<(String, i64)>,
     /// Counts dropped/picked up via DropItem/PickupItem since last diff so ground drops aren't
     /// misattributed to the open container.
     ground_delta: HashMap<String, i64>,
@@ -329,7 +332,21 @@ fn offset_block(pos: BlockPos, face: BlockFace) -> BlockPos {
     }
 }
 
-fn snapshot_player_item_counts(pid: &str) -> HashMap<String, i64> {
+fn read_cursor_item(pid: &str) -> Option<(String, i64)> {
+    let cur = player::get_cursor_stack(pid)?;
+    if cur.is_empty() {
+        return None;
+    }
+    let id = inventory::item_id(&cur);
+    let c = i64::from(inventory::item_count(&cur));
+    if !id.is_empty() && c > 0 {
+        Some((id, c))
+    } else {
+        None
+    }
+}
+
+fn snapshot_player_item_counts(pid: &str) -> (HashMap<String, i64>, Option<(String, i64)>) {
     let mut counts: HashMap<String, i64> = HashMap::new();
     for stack in inventory::get_contents(pid) {
         if !stack.is_empty() {
@@ -340,16 +357,11 @@ fn snapshot_player_item_counts(pid: &str) -> HashMap<String, i64> {
             }
         }
     }
-    if let Some(cur) = player::get_cursor_stack(pid)
-        && !cur.is_empty()
-    {
-        let id = inventory::item_id(&cur);
-        let c = i64::from(inventory::item_count(&cur));
-        if !id.is_empty() && c > 0 {
-            *counts.entry(id).or_insert(0) += c;
-        }
+    let cursor = read_cursor_item(pid);
+    if let Some((ref id, c)) = cursor {
+        *counts.entry(id.clone()).or_insert(0) += c;
     }
-    counts
+    (counts, cursor)
 }
 
 impl Runtime {
@@ -369,6 +381,7 @@ impl Runtime {
                 },
             );
         }
+        self.sync_event_listeners();
     }
 
     fn tracked_world_id(&mut self, world_key: &str) -> Option<u16> {
@@ -432,7 +445,36 @@ impl Runtime {
     }
 
     fn sync_inv_listener(&self) {
-        events::set_listening(EventKind::InventoryChanged, !self.open_containers.is_empty());
+        let has_open = !self.open_containers.is_empty();
+        let any_tracked = self.worlds.values().any(|w| w.tracked);
+        let cfg = &self.store.config;
+        events::set_listening(EventKind::InventoryChanged, has_open);
+        events::set_listening(EventKind::MenuClose, has_open);
+        events::set_listening(EventKind::DropItem, (any_tracked && cfg.item_drops) || has_open);
+        events::set_listening(EventKind::PickupItem, (any_tracked && cfg.item_pickups) || has_open);
+    }
+
+    fn sync_event_listeners(&self) {
+        let any_tracked = self.worlds.values().any(|w| w.tracked);
+        let any_inspector = !self.inspectors.is_empty();
+        let has_open = !self.open_containers.is_empty();
+        let cfg = &self.store.config;
+
+        events::set_listening(EventKind::BlockBreak, (any_tracked && cfg.block_break) || any_inspector);
+        events::set_listening(EventKind::BlockPlace, (any_tracked && cfg.block_place) || any_inspector);
+        events::set_listening(EventKind::PlayerInteract, (any_tracked && cfg.player_interactions) || any_inspector);
+        events::set_listening(EventKind::Explode, any_tracked && cfg.explosions);
+        events::set_listening(EventKind::LeavesDecay, any_tracked && cfg.leaf_decay);
+        events::set_listening(EventKind::PortalCreate, any_tracked && cfg.portals);
+        events::set_listening(EventKind::ContainerOpen, any_tracked && cfg.item_transactions);
+        events::set_listening(EventKind::InventoryChanged, has_open);
+        events::set_listening(EventKind::MenuClose, has_open);
+        events::set_listening(EventKind::DropItem, (any_tracked && cfg.item_drops) || has_open);
+        events::set_listening(EventKind::PickupItem, (any_tracked && cfg.item_pickups) || has_open);
+        events::set_listening(EventKind::EntityDeath, any_tracked && cfg.entity_kills);
+        events::set_listening(EventKind::PlayerDeath, any_tracked && cfg.entity_kills);
+        events::set_listening(EventKind::AsyncChat, any_tracked && cfg.player_messages);
+        events::set_listening(EventKind::PlayerCommandPreprocess, any_tracked && cfg.player_commands);
     }
 
     fn tracked_and_skipped_world_counts(&self) -> (usize, usize) {
@@ -904,9 +946,11 @@ fn handle_command(sender: CommandSender, args: Vec<String>) {
                 return;
             };
             if rt.inspectors.remove(&uid) {
+                rt.sync_event_listeners();
                 send_mm(&target, &format!("{PREFIX}<white>Inspector disabled.</white>"));
             } else {
                 rt.inspectors.insert(uid);
+                rt.sync_event_listeners();
                 send_mm(
                     &target,
                     &format!("{PREFIX}<white>Inspector enabled.</white> <gray>(Left-click block or right-click container/face)</gray>"),
@@ -1463,8 +1507,11 @@ impl Guest for BlockLogPlugin {
                 }
             }
             Event::PlayerQuit(ev) if handler == rt.handlers.log_quit => {
-                rt.inspectors.remove(&ev.player);
-                if rt.open_containers.remove(&ev.player).is_some() {
+                let inspector_removed = rt.inspectors.remove(&ev.player);
+                let container_removed = rt.open_containers.remove(&ev.player).is_some();
+                if inspector_removed {
+                    rt.sync_event_listeners();
+                } else if container_removed {
                     rt.sync_inv_listener();
                 }
                 let info_opt = server::get_player_info(&ev.player);
@@ -1670,7 +1717,7 @@ impl Guest for BlockLogPlugin {
                     && let Some(wid) = rt.tracked_world_id(&ev.dimension)
                 {
                     let container_sym = rt.store.dict.intern_symbol(&ev.container);
-                    let baseline_counts = snapshot_player_item_counts(&ev.opener);
+                    let (baseline_counts, cursor_item) = snapshot_player_item_counts(&ev.opener);
                     rt.open_containers.insert(
                         ev.opener.clone(),
                         OpenContainer {
@@ -1678,6 +1725,7 @@ impl Guest for BlockLogPlugin {
                             pos: ev.pos,
                             container_sym,
                             baseline_counts,
+                            cursor_item,
                             ground_delta: HashMap::new(),
                         },
                     );
@@ -1689,21 +1737,51 @@ impl Guest for BlockLogPlugin {
                     && rt.open_containers.contains_key(&ev.player)
                     && let Some(cp) = rt.ensure_player(&ev.player)
                 {
-                    let current_counts = snapshot_player_item_counts(&ev.player);
+                    // Compute exact per-item deltas directly from `ev.changes` + 1 cursor lookup,
+                    // avoiding a 46-slot `get_contents` full scan (~94 WIT calls/tick).
+                    let mut raw_deltas: HashMap<String, i64> = HashMap::new();
+                    for chg in &ev.changes {
+                        if !chg.before.is_empty() {
+                            let id = inventory::item_id(&chg.before);
+                            let c = i64::from(inventory::item_count(&chg.before));
+                            if !id.is_empty() && c > 0 {
+                                *raw_deltas.entry(id).or_insert(0) -= c;
+                            }
+                        }
+                        if !chg.after.is_empty() {
+                            let id = inventory::item_id(&chg.after);
+                            let c = i64::from(inventory::item_count(&chg.after));
+                            if !id.is_empty() && c > 0 {
+                                *raw_deltas.entry(id).or_insert(0) += c;
+                            }
+                        }
+                    }
+                    let new_cursor = read_cursor_item(&ev.player);
                     if let Some(oc) = rt.open_containers.get_mut(&ev.player) {
-                        let mut keys: HashSet<String> = oc.baseline_counts.keys().cloned().collect();
-                        keys.extend(current_counts.keys().cloned());
+                        if oc.cursor_item != new_cursor {
+                            if let Some((old_id, old_c)) = oc.cursor_item.take() {
+                                *raw_deltas.entry(old_id).or_insert(0) -= old_c;
+                            }
+                            if let Some((ref new_id, new_c)) = new_cursor {
+                                *raw_deltas.entry(new_id.clone()).or_insert(0) += new_c;
+                            }
+                            oc.cursor_item = new_cursor;
+                        }
                         let mut deltas: Vec<(String, i64)> = Vec::new();
-                        for k in keys {
-                            let before = oc.baseline_counts.get(&k).copied().unwrap_or(0);
-                            let after = current_counts.get(&k).copied().unwrap_or(0);
+                        for (k, delta) in raw_deltas {
+                            if delta != 0 {
+                                let entry = oc.baseline_counts.entry(k.clone()).or_insert(0);
+                                *entry += delta;
+                                if *entry <= 0 {
+                                    oc.baseline_counts.remove(&k);
+                                }
+                            }
                             let ground = oc.ground_delta.remove(&k).unwrap_or(0);
-                            let net = (after - before) - ground;
+                            let net = delta - ground;
                             if net != 0 {
                                 deltas.push((k, net));
                             }
                         }
-                        oc.baseline_counts = current_counts;
                         let wid = oc.world_id;
                         let pos = oc.pos;
                         let csym = oc.container_sym;
@@ -1739,7 +1817,7 @@ impl Guest for BlockLogPlugin {
                     if rt.store.config.item_transactions
                         && let Some(cp) = rt.ensure_player(&ev.player)
                     {
-                        let current_counts = snapshot_player_item_counts(&ev.player);
+                        let (current_counts, _) = snapshot_player_item_counts(&ev.player);
                         let mut keys: HashSet<String> = oc.baseline_counts.keys().cloned().collect();
                         keys.extend(current_counts.keys().cloned());
                         for k in keys {
@@ -1773,7 +1851,18 @@ impl Guest for BlockLogPlugin {
                 }
             }
             Event::DropItem(ev) if handler == rt.handlers.log_drop && !ev.cancelled => {
-                if let Some(stack) = inventory::held_item(&ev.player)
+                // Gate on cached world tracking / open container BEFORE any WIT item/info calls.
+                let has_open = rt.open_containers.contains_key(&ev.player);
+                let tracked_drop = if rt.store.config.item_drops {
+                    rt.ensure_player(&ev.player).and_then(|cp| {
+                        rt.tracked_world_id(&cp.world_key)
+                            .map(|wid| (cp.actor_id, wid))
+                    })
+                } else {
+                    None
+                };
+                if (has_open || tracked_drop.is_some())
+                    && let Some(stack) = inventory::held_item(&ev.player)
                     && !stack.is_empty()
                 {
                     let item = inventory::item_id(&stack);
@@ -1781,19 +1870,17 @@ impl Guest for BlockLogPlugin {
                         if let Some(oc) = rt.open_containers.get_mut(&ev.player) {
                             *oc.ground_delta.entry(item.clone()).or_insert(0) -= 1;
                         }
-                        if rt.store.config.item_drops
-                            && let Some(info) = server::get_player_info(&ev.player)
-                            && let Some(cp) = rt.ensure_player(&ev.player)
-                            && let Some(wid) = rt.tracked_world_id(&info.world)
+                        if let Some((actor_id, wid)) = tracked_drop
+                            && let Some(loc) = player::position(&ev.player)
                         {
                             let isym = rt.store.dict.intern_symbol(&item);
                             rt.store.record(
                                 wid,
                                 ts,
-                                cp.actor_id,
-                                info.x.floor() as i32,
-                                info.y.floor() as i32,
-                                info.z.floor() as i32,
+                                actor_id,
+                                loc.pos.x.floor() as i32,
+                                loc.pos.y.floor() as i32,
+                                loc.pos.z.floor() as i32,
                                 ActionKind::ItemDrop,
                                 isym,
                                 0,
@@ -1805,31 +1892,41 @@ impl Guest for BlockLogPlugin {
                 }
             }
             Event::PickupItem(ev) if handler == rt.handlers.log_pickup && !ev.cancelled => {
-                let item = inventory::item_id(&ev.stack);
-                let amt = inventory::item_count(&ev.stack).max(0) as u32;
-                if !item.is_empty() && amt > 0 {
-                    if let Some(oc) = rt.open_containers.get_mut(&ev.player) {
-                        *oc.ground_delta.entry(item.clone()).or_insert(0) += i64::from(amt);
-                    }
-                    if rt.store.config.item_pickups
-                        && let Some(info) = server::get_player_info(&ev.player)
-                        && let Some(cp) = rt.ensure_player(&ev.player)
-                        && let Some(wid) = rt.tracked_world_id(&info.world)
-                    {
-                        let isym = rt.store.dict.intern_symbol(&item);
-                        rt.store.record(
-                            wid,
-                            ts,
-                            cp.actor_id,
-                            info.x.floor() as i32,
-                            info.y.floor() as i32,
-                            info.z.floor() as i32,
-                            ActionKind::ItemPickup,
-                            isym,
-                            0,
-                            amt,
-                            String::new(),
-                        );
+                // Gate on cached world tracking / open container BEFORE any WIT item/info calls.
+                let has_open = rt.open_containers.contains_key(&ev.player);
+                let tracked_pickup = if rt.store.config.item_pickups {
+                    rt.ensure_player(&ev.player).and_then(|cp| {
+                        rt.tracked_world_id(&cp.world_key)
+                            .map(|wid| (cp.actor_id, wid))
+                    })
+                } else {
+                    None
+                };
+                if has_open || tracked_pickup.is_some() {
+                    let item = inventory::item_id(&ev.stack);
+                    let amt = inventory::item_count(&ev.stack).max(0) as u32;
+                    if !item.is_empty() && amt > 0 {
+                        if let Some(oc) = rt.open_containers.get_mut(&ev.player) {
+                            *oc.ground_delta.entry(item.clone()).or_insert(0) += i64::from(amt);
+                        }
+                        if let Some((actor_id, wid)) = tracked_pickup
+                            && let Some(loc) = player::position(&ev.player)
+                        {
+                            let isym = rt.store.dict.intern_symbol(&item);
+                            rt.store.record(
+                                wid,
+                                ts,
+                                actor_id,
+                                loc.pos.x.floor() as i32,
+                                loc.pos.y.floor() as i32,
+                                loc.pos.z.floor() as i32,
+                                ActionKind::ItemPickup,
+                                isym,
+                                0,
+                                amt,
+                                String::new(),
+                            );
+                        }
                     }
                 }
             }
@@ -1906,17 +2003,17 @@ impl Guest for BlockLogPlugin {
             }
             Event::AsyncChat(ev) if handler == rt.handlers.log_chat && !ev.cancelled => {
                 if rt.store.config.player_messages
-                    && let Some(info) = server::get_player_info(&ev.player)
                     && let Some(cp) = rt.ensure_player(&ev.player)
-                    && let Some(wid) = rt.tracked_world_id(&info.world)
+                    && let Some(wid) = rt.tracked_world_id(&cp.world_key)
+                    && let Some(loc) = player::position(&ev.player)
                 {
                     rt.store.record(
                         wid,
                         ts,
                         cp.actor_id,
-                        info.x.floor() as i32,
-                        info.y.floor() as i32,
-                        info.z.floor() as i32,
+                        loc.pos.x.floor() as i32,
+                        loc.pos.y.floor() as i32,
+                        loc.pos.z.floor() as i32,
                         ActionKind::PlayerChat,
                         0,
                         0,
@@ -1928,9 +2025,9 @@ impl Guest for BlockLogPlugin {
             Event::PlayerCommandPreprocess(ev) if handler == rt.handlers.log_cmd && !ev.cancelled => {
                 if rt.store.config.player_commands
                     && let Some(pid) = ev.player.as_deref()
-                    && let Some(info) = server::get_player_info(pid)
                     && let Some(cp) = rt.ensure_player(pid)
-                    && let Some(wid) = rt.tracked_world_id(&info.world)
+                    && let Some(wid) = rt.tracked_world_id(&cp.world_key)
+                    && let Some(loc) = player::position(pid)
                 {
                     let full = if ev.args.is_empty() {
                         format!("/{}", ev.name)
@@ -1941,9 +2038,9 @@ impl Guest for BlockLogPlugin {
                         wid,
                         ts,
                         cp.actor_id,
-                        info.x.floor() as i32,
-                        info.y.floor() as i32,
-                        info.z.floor() as i32,
+                        loc.pos.x.floor() as i32,
+                        loc.pos.y.floor() as i32,
+                        loc.pos.z.floor() as i32,
                         ActionKind::PlayerCommand,
                         0,
                         0,
