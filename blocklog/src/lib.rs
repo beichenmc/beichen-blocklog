@@ -203,6 +203,8 @@ struct Runtime {
     worlds: HashMap<String, CachedWorld>,
     players: HashMap<String, CachedPlayer>,
     inspectors: HashSet<String>,
+    #[cfg(feature = "fast-batch")]
+    inspect_handlers_listening: bool,
     open_containers: HashMap<String, OpenContainer>,
     last_lookup: HashMap<String, CachedLookup>,
     last_undo: HashMap<String, UndoBatch>,
@@ -348,12 +350,23 @@ fn read_cursor_item(pid: &str) -> Option<(String, i64)> {
 
 fn snapshot_player_item_counts(pid: &str) -> (HashMap<String, i64>, Option<(String, i64)>) {
     let mut counts: HashMap<String, i64> = HashMap::new();
-    for stack in inventory::get_contents(pid) {
-        if !stack.is_empty() {
-            let id = inventory::item_id(&stack);
-            let c = i64::from(inventory::item_count(&stack));
-            if !id.is_empty() && c > 0 {
-                *counts.entry(id).or_insert(0) += c;
+    #[cfg(feature = "fast-batch")]
+    {
+        for summary in bindings::fast_batch::get_item_summaries(pid) {
+            if !summary.item_id.is_empty() && summary.count > 0 {
+                *counts.entry(summary.item_id).or_insert(0) += i64::from(summary.count);
+            }
+        }
+    }
+    #[cfg(not(feature = "fast-batch"))]
+    {
+        for stack in inventory::get_contents(pid) {
+            if !stack.is_empty() {
+                let id = inventory::item_id(&stack);
+                let c = i64::from(inventory::item_count(&stack));
+                if !id.is_empty() && c > 0 {
+                    *counts.entry(id).or_insert(0) += c;
+                }
             }
         }
     }
@@ -454,11 +467,19 @@ impl Runtime {
         events::set_listening(EventKind::PickupItem, (any_tracked && cfg.item_pickups) || has_open);
     }
 
-    fn sync_event_listeners(&self) {
+    fn sync_event_listeners(&mut self) {
         let any_tracked = self.worlds.values().any(|w| w.tracked);
         let any_inspector = !self.inspectors.is_empty();
         let has_open = !self.open_containers.is_empty();
         let cfg = &self.store.config;
+
+        #[cfg(feature = "fast-batch")]
+        if self.inspect_handlers_listening != any_inspector {
+            bindings::fast_batch::set_handler_listening(self.handlers.inspect_interact, any_inspector);
+            bindings::fast_batch::set_handler_listening(self.handlers.inspect_break, any_inspector);
+            bindings::fast_batch::set_handler_listening(self.handlers.inspect_place, any_inspector);
+            self.inspect_handlers_listening = any_inspector;
+        }
 
         events::set_listening(EventKind::BlockBreak, (any_tracked && cfg.block_break) || any_inspector);
         events::set_listening(EventKind::BlockPlace, (any_tracked && cfg.block_place) || any_inspector);
@@ -1340,6 +1361,8 @@ impl Guest for BlockLogPlugin {
             worlds: HashMap::new(),
             players: HashMap::new(),
             inspectors: HashSet::new(),
+            #[cfg(feature = "fast-batch")]
+            inspect_handlers_listening: true,
             open_containers: HashMap::new(),
             last_lookup: HashMap::new(),
             last_undo: HashMap::new(),

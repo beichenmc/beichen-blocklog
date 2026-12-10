@@ -9,6 +9,9 @@ publish.workspace = true
 [lib]
 crate-type = ["cdylib"]
 
+[features]
+fast-batch = []
+
 [dependencies]
 beichen-plugin-bindings.workspace = true
 beichen-plugin-fmt.workspace = true
