@@ -2,6 +2,9 @@
 [build]
 target = "wasm32-wasip2"
 
+[target.wasm32-wasip2]
+rustflags = ["-C", "link-arg=-zstack-size=131072"]
+
 # Use git CLI so private GitHub dependencies honor local credentials / SSH / credential helpers.
 [net]
 git-fetch-with-cli = true
