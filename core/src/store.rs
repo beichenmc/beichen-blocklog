@@ -17,6 +17,27 @@ use crate::segment::{
 
 pub const DICT_FILE: &str = "dict.bin";
 pub const MANIFEST_FILE: &str = "manifest.bin";
+/// Linear growth step for the per-world hot buffer once past small initial capacity,
+/// preventing multi-MiB contiguous `Vec` doubling spikes in WASM linear memory.
+const HOT_EVENTS_GROW_STEP: usize = 4_096;
+/// Maximum events serialized into a single WAL frame so burst flushes stay bounded in RAM.
+const WAL_FRAME_CHUNK_EVENTS: usize = 4_096;
+
+#[inline]
+fn push_bounded_event(buf: &mut Vec<RawEvent>, ev: RawEvent) {
+    if buf.len() == buf.capacity() {
+        let cap = buf.capacity();
+        let add = if cap == 0 {
+            256
+        } else if cap < HOT_EVENTS_GROW_STEP {
+            cap
+        } else {
+            HOT_EVENTS_GROW_STEP
+        };
+        buf.reserve_exact(add);
+    }
+    buf.push(ev);
+}
 
 /// Minimal file I/O abstraction matching `beichenmc:plugin@0.14.0::storage`.
 pub trait FileBackend {
@@ -285,19 +306,22 @@ impl BlockLogStore {
         }
         let seq_id = entry.next_seq_id;
         entry.next_seq_id += 1;
-        entry.events.push(RawEvent {
-            seq_id,
-            time_sec,
-            actor_id,
-            x,
-            y,
-            z,
-            kind,
-            old_sym,
-            new_sym,
-            amount,
-            text,
-        });
+        push_bounded_event(
+            &mut entry.events,
+            RawEvent {
+                seq_id,
+                time_sec,
+                actor_id,
+                x,
+                y,
+                z,
+                kind,
+                old_sym,
+                new_sym,
+                amount,
+                text,
+            },
+        );
         seq_id
     }
 
@@ -319,22 +343,36 @@ impl BlockLogStore {
                     entry.wal_flushed_len = 0;
                     entry.wal_bytes = 0;
                 } else {
-                    let frame = encode_wal_frame(&entry.events);
-                    let new_len = frame.len() as u64;
-                    backend.write_file(&wal_path(wid), frame)?;
+                    let path = wal_path(wid);
+                    let mut new_len = 0u64;
+                    for (idx, chunk) in entry.events.chunks(WAL_FRAME_CHUNK_EVENTS).enumerate() {
+                        let frame = encode_wal_frame(chunk);
+                        if frame.is_empty() {
+                            continue;
+                        }
+                        new_len = new_len.saturating_add(frame.len() as u64);
+                        if idx == 0 {
+                            backend.write_file(&path, frame)?;
+                        } else {
+                            backend.append_file(&path, &frame)?;
+                        }
+                    }
                     entry.wal_flushed_len = entry.events.len();
                     entry.wal_bytes = new_len;
                 }
                 entry.wal_needs_rewrite = false;
                 flushed_events += new_events;
             } else if entry.wal_flushed_len < entry.events.len() {
-                let slice = &entry.events[entry.wal_flushed_len..];
-                let frame = encode_wal_frame(slice);
-                if !frame.is_empty() {
-                    backend.append_file(&wal_path(wid), &frame)?;
-                    entry.wal_bytes = entry.wal_bytes.saturating_add(frame.len() as u64);
+                let path = wal_path(wid);
+                let pending_len = entry.events.len() - entry.wal_flushed_len;
+                for chunk in entry.events[entry.wal_flushed_len..].chunks(WAL_FRAME_CHUNK_EVENTS) {
+                    let frame = encode_wal_frame(chunk);
+                    if !frame.is_empty() {
+                        backend.append_file(&path, &frame)?;
+                        entry.wal_bytes = entry.wal_bytes.saturating_add(frame.len() as u64);
+                    }
                 }
-                flushed_events += slice.len();
+                flushed_events += pending_len;
                 entry.wal_flushed_len = entry.events.len();
             }
         }
@@ -380,8 +418,8 @@ impl BlockLogStore {
         backend.write_file(&path, bytes)?;
         entry.next_seg_seq = seq.saturating_add(1);
         entry.events.clear();
-        if entry.events.capacity() > self.config.segment_target_events.saturating_mul(2) {
-            entry.events.shrink_to(self.config.segment_target_events);
+        if entry.events.capacity() > HOT_EVENTS_GROW_STEP {
+            entry.events.shrink_to(HOT_EVENTS_GROW_STEP);
         }
         entry.wal_flushed_len = 0;
         entry.wal_bytes = 0;

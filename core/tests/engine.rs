@@ -648,3 +648,44 @@ fn cube_radius_extreme_coords_and_symbol_filter_excludes_chat_events() {
     let good_purge: Vec<String> = ["t:30d"].iter().map(|s| (*s).to_string()).collect();
     assert!(parse_query(&good_purge, None, &store.dict, &cfg, now, QueryMode::Purge).is_ok());
 }
+
+#[test]
+fn chunked_wal_flush_and_rewrite_roundtrip_burst() {
+    let mut backend = MemFileBackend::default();
+    let cfg = BlockLogConfig::default();
+    assert_eq!(cfg.segment_target_events, 16_384);
+
+    let mut store = BlockLogStore::open(&backend, cfg.clone());
+    let wid = store.dict.intern_world("minecraft:overworld", "world");
+    let tnt = store.dict.intern_cause("#tnt");
+    let stone = store.dict.intern_symbol("minecraft:stone");
+
+    // Record 10,000 events (> 2 WAL chunks of 4,096) in one burst before flushing.
+    let burst = 10_000usize;
+    for i in 0..burst {
+        store.record(
+            wid,
+            1_700_000_000 + (i as i64 / 100),
+            tnt,
+            (i % 64) as i32,
+            64,
+            (i / 64) as i32,
+            ActionKind::BlockExplode,
+            stone,
+            AIR_SYMBOL_ID,
+            0,
+            String::new(),
+        );
+    }
+    assert_eq!(store.flush_wal(&mut backend).unwrap(), burst);
+
+    // Append trailing garbage so reopen triggers the chunked `wal_needs_rewrite` path.
+    backend.append_file(&wal_path(wid), b"BCPW\xff\x00\x00\x00torn").unwrap();
+    let mut reopened = BlockLogStore::open(&backend, cfg.clone());
+    assert_eq!(reopened.stats().hot_events, burst);
+    reopened.record(wid, 1_700_000_999, tnt, 0, 64, 0, ActionKind::BlockExplode, stone, AIR_SYMBOL_ID, 0, String::new());
+    assert_eq!(reopened.flush_wal(&mut backend).unwrap(), 1);
+
+    let reopened2 = BlockLogStore::open(&backend, cfg);
+    assert_eq!(reopened2.stats().hot_events, burst + 1);
+}

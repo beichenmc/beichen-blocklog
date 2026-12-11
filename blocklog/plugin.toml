@@ -5,6 +5,9 @@ commands = ["co", "core", "coreprotect"]
 # Match op >= 2 fallback when no permission node is set.
 command-permission-op = 2
 
+[limits]
+memory_mib = 64
+
 [command-permissions]
 "co" = [
     "coreprotect.*",

@@ -279,20 +279,20 @@ pub fn encode_segment(
     );
     raw_body.extend_from_slice(&events[0].time_sec.to_le_bytes());
     for col in [
-        &col_seq,
-        &col_kind,
-        &col_dt,
-        &col_actor,
-        &col_dx,
-        &col_dy,
-        &col_dz,
-        &col_old,
-        &col_new,
-        &col_amount,
-        &col_text,
+        col_seq,
+        col_kind,
+        col_dt,
+        col_actor,
+        col_dx,
+        col_dy,
+        col_dz,
+        col_old,
+        col_new,
+        col_amount,
+        col_text,
     ] {
         write_varu32(&mut raw_body, col.len() as u32);
-        raw_body.extend_from_slice(col);
+        raw_body.extend_from_slice(&col);
     }
 
     // 3. Compress with pure-Rust DEFLATE (miniz_oxide). Fall back to raw if incompressible.

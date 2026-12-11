@@ -121,7 +121,7 @@ impl Default for BlockLogConfig {
                 .iter()
                 .map(|s| (*s).to_string())
                 .collect(),
-            segment_target_events: 65_536,
+            segment_target_events: 16_384,
             wal_flush_seconds: 2,
             compression_level: 6,
             blocks_per_tick: 512,
@@ -144,7 +144,7 @@ impl BlockLogConfig {
 
     pub fn clamp(&mut self) {
         self.page_size = self.page_size.clamp(1, 25);
-        self.segment_target_events = self.segment_target_events.clamp(256, 262_144);
+        self.segment_target_events = self.segment_target_events.clamp(256, 65_536);
         self.wal_flush_seconds = self.wal_flush_seconds.clamp(1, 60);
         self.compression_level = self.compression_level.clamp(1, 9);
         self.blocks_per_tick = self.blocks_per_tick.clamp(64, 3_500);
@@ -249,7 +249,7 @@ excluded-world-prefixes:
   - temp_
 
 # Columnar segment engine tuning
-segment-target-events: 65536
+segment-target-events: 16384
 wal-flush-seconds: 2
 compression-level: 6
 blocks-per-tick: 512
