@@ -38,7 +38,8 @@ use blocklog_core::format::{
 };
 use blocklog_core::model::{ActionKind, ResolvedEvent};
 use blocklog_core::query::{
-    LookupQuery, QueryMode, QueryOrigin, SpatialFilter, parse_query,
+    LOOKUP_PERMISSION_MASKS, LookupQuery, QueryMode, QueryOrigin, SpatialFilter,
+    apply_lookup_permission_mask, parse_action_mask, parse_query,
 };
 use blocklog_core::store::{BlockLogStore, FileBackend, ScanJob};
 use parking_lot::Mutex;
@@ -269,6 +270,19 @@ fn has_perm(sender: &CommandSender, node: &str) -> bool {
         return true;
     }
     server::get_player_info(uid).is_some_and(|p| p.op)
+}
+
+fn allowed_lookup_mask(sender: &CommandSender) -> u32 {
+    if has_perm(sender, "coreprotect.lookup") {
+        return ActionKind::ALL_MASK;
+    }
+    let mut mask = 0u32;
+    for &(node, bits) in LOOKUP_PERMISSION_MASKS {
+        if has_perm(sender, node) {
+            mask |= bits;
+        }
+    }
+    mask
 }
 
 fn is_container_block(state: &str) -> bool {
@@ -626,6 +640,17 @@ impl Runtime {
     fn prepare_and_run_mutation(&mut self, owner: JobOwner, is_rollback: bool, scan: ScanJob) {
         let target = owner.chat_target();
         let label = if is_rollback { "Rollback" } else { "Restore" };
+
+        if scan.truncated {
+            let cap = scan.query.limit.unwrap_or(scan.matches.len());
+            send_mm(
+                &target,
+                &format!(
+                    "{PREFIX}<red>{label} matched more than {cap} events (scan safety cap) and was aborted to avoid a partial/inconsistent state. Narrow r:/t:/u:.</red>"
+                ),
+            );
+            return;
+        }
 
         // Filter eligible events:
         // - Rollback touches un-rolled-back block mutations (+ entity kills if configured).
@@ -1056,7 +1081,8 @@ fn handle_command(sender: CommandSender, args: Vec<String>) {
             );
         }
         "lookup" | "l" => {
-            if !has_perm(&sender, "coreprotect.lookup") {
+            let allowed_mask = allowed_lookup_mask(&sender);
+            if allowed_mask == 0 {
                 send_mm(&target, &format!("{PREFIX}<red>You don't have permission.</red>"));
                 return;
             }
@@ -1081,7 +1107,7 @@ fn handle_command(sender: CommandSender, args: Vec<String>) {
                 }
             }
             let origin = sender_origin(rt, &sender);
-            let q = match parse_query(
+            let mut q = match parse_query(
                 &rest,
                 origin.as_ref(),
                 &rt.store.dict,
@@ -1095,6 +1121,10 @@ fn handle_command(sender: CommandSender, args: Vec<String>) {
                     return;
                 }
             };
+            if let Err(e) = apply_lookup_permission_mask(&mut q, allowed_mask) {
+                send_mm(&target, &format!("{PREFIX}<red>{}</red>", escape_mm(&e)));
+                return;
+            }
             rt.submit_scan_job(
                 sender_owner(&sender),
                 QueryMode::Lookup,
@@ -1105,7 +1135,8 @@ fn handle_command(sender: CommandSender, args: Vec<String>) {
             );
         }
         "near" => {
-            if !has_perm(&sender, "coreprotect.lookup") {
+            let allowed_mask = allowed_lookup_mask(&sender);
+            if allowed_mask == 0 {
                 send_mm(&target, &format!("{PREFIX}<red>You don't have permission.</red>"));
                 return;
             }
@@ -1115,7 +1146,7 @@ fn handle_command(sender: CommandSender, args: Vec<String>) {
                 .unwrap_or(5);
             let origin = sender_origin(rt, &sender);
             let synth = vec![format!("r:{r}"), "t:24h".to_string()];
-            let q = match parse_query(
+            let mut q = match parse_query(
                 &synth,
                 origin.as_ref(),
                 &rt.store.dict,
@@ -1129,6 +1160,10 @@ fn handle_command(sender: CommandSender, args: Vec<String>) {
                     return;
                 }
             };
+            if let Err(e) = apply_lookup_permission_mask(&mut q, allowed_mask) {
+                send_mm(&target, &format!("{PREFIX}<red>{}</red>", escape_mm(&e)));
+                return;
+            }
             rt.submit_scan_job(
                 sender_owner(&sender),
                 QueryMode::Lookup,
@@ -2137,7 +2172,7 @@ impl Guest for BlockLogPlugin {
             let prefix = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_default();
             let subs: &[(&str, bool)] = &[
                 ("inspect", has_perm(&sender, "coreprotect.inspect")),
-                ("lookup", has_perm(&sender, "coreprotect.lookup")),
+                ("lookup", allowed_lookup_mask(&sender) != 0),
                 ("rollback", has_perm(&sender, "coreprotect.rollback")),
                 ("restore", has_perm(&sender, "coreprotect.restore")),
                 (
@@ -2145,7 +2180,7 @@ impl Guest for BlockLogPlugin {
                     has_perm(&sender, "coreprotect.rollback")
                         || has_perm(&sender, "coreprotect.restore"),
                 ),
-                ("near", has_perm(&sender, "coreprotect.lookup")),
+                ("near", allowed_lookup_mask(&sender) != 0),
                 ("purge", has_perm(&sender, "coreprotect.purge")),
                 ("status", has_perm(&sender, "coreprotect.status")),
                 ("compact", has_perm(&sender, "coreprotect.purge")),
@@ -2221,9 +2256,18 @@ impl Guest for BlockLogPlugin {
                             "sign",
                             "portal",
                         ];
+                        let allowed_mask = if matches!(sub.as_str(), "lookup" | "l") {
+                            allowed_lookup_mask(&sender)
+                        } else {
+                            ActionKind::ALL_MASK
+                        };
                         return ACTIONS
                             .iter()
-                            .filter(|a| a.starts_with(&last_part))
+                            .filter(|a| {
+                                a.starts_with(&last_part)
+                                    && parse_action_mask(a)
+                                        .is_ok_and(|m| (m & !allowed_mask) == 0)
+                            })
                             .map(|a| format!("{list_prefix}{a}"))
                             .take(25)
                             .collect();

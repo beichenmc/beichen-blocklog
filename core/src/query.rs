@@ -36,6 +36,8 @@ pub struct LookupQuery {
     pub time_to: Option<i64>,
     /// Bitmask of allowed [`ActionKind`]s.
     pub action_mask: u32,
+    /// True if the caller explicitly passed `a:`/`action:` in the command arguments.
+    pub explicit_action_filter: bool,
     /// Raw user include strings (`u:`). Empty = all actors.
     pub include_users_raw: Vec<String>,
     /// Resolved actor IDs for `include_users_raw` (empty if `include_users_raw` is empty).
@@ -84,6 +86,7 @@ impl LookupQuery {
             time_from: None,
             time_to: None,
             action_mask: mask,
+            explicit_action_filter: false,
             include_users_raw: Vec::new(),
             include_actors: HashSet::new(),
             exclude_raw: Vec::new(),
@@ -376,6 +379,7 @@ pub fn parse_query(
         time_from,
         time_to,
         action_mask: final_action_mask,
+        explicit_action_filter: action_mask.is_some(),
         include_users_raw,
         include_actors,
         exclude_raw,
@@ -489,6 +493,66 @@ pub fn parse_duration_secs(spec: &str) -> Result<i64, String> {
         return Err(format!("Invalid time duration '{spec}'."));
     }
     Ok(total.round() as i64)
+}
+
+/// Granular `/co lookup` permission nodes and the [`ActionKind`] bitmask each node authorizes.
+pub const LOOKUP_PERMISSION_MASKS: &[(&str, u32)] = &[
+    (
+        "coreprotect.lookup.block",
+        ActionKind::BlockBreak.bit()
+            | ActionKind::BlockPlace.bit()
+            | ActionKind::BlockExplode.bit()
+            | ActionKind::BlockDecay.bit()
+            | ActionKind::PortalCreate.bit()
+            | ActionKind::BlockInteract.bit()
+            | ActionKind::SignText.bit(),
+    ),
+    (
+        "coreprotect.lookup.container",
+        ActionKind::ContainerAdd.bit() | ActionKind::ContainerRemove.bit(),
+    ),
+    ("coreprotect.lookup.chat", ActionKind::PlayerChat.bit()),
+    ("coreprotect.lookup.command", ActionKind::PlayerCommand.bit()),
+    (
+        "coreprotect.lookup.session",
+        ActionKind::SessionLogin.bit() | ActionKind::SessionLogout.bit(),
+    ),
+    ("coreprotect.lookup.kill", ActionKind::EntityKill.bit()),
+    (
+        "coreprotect.lookup.item",
+        ActionKind::ItemDrop.bit() | ActionKind::ItemPickup.bit(),
+    ),
+];
+
+/// Enforce a granular lookup permission bitmask on a parsed [`LookupQuery`].
+///
+/// - If `allowed_mask == 0`, returns a permission error.
+/// - If the user explicitly passed `a:...` containing any disallowed action bit, returns a
+///   permission error instead of silently returning empty results.
+/// - If no explicit `a:...` filter was supplied, narrows `query.action_mask` to `allowed_mask`.
+pub fn apply_lookup_permission_mask(
+    query: &mut LookupQuery,
+    allowed_mask: u32,
+) -> Result<(), String> {
+    if allowed_mask == 0 {
+        return Err("You don't have permission.".into());
+    }
+    if allowed_mask == ActionKind::ALL_MASK {
+        return Ok(());
+    }
+    if query.explicit_action_filter {
+        if (query.action_mask & !allowed_mask) != 0 {
+            return Err(
+                "You don't have permission to look up one or more of the requested actions.".into(),
+            );
+        }
+    } else {
+        query.action_mask &= allowed_mask;
+        if query.action_mask == 0 {
+            return Err("You don't have permission.".into());
+        }
+    }
+    Ok(())
 }
 
 pub fn parse_action_mask(spec: &str) -> Result<u32, String> {

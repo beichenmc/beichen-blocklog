@@ -689,3 +689,185 @@ fn chunked_wal_flush_and_rewrite_roundtrip_burst() {
     let reopened2 = BlockLogStore::open(&backend, cfg);
     assert_eq!(reopened2.stats().hot_events, burst + 1);
 }
+
+#[test]
+fn multi_world_scan_limit_keeps_newest_events_and_early_exits_older_segments() {
+    let mut backend = MemFileBackend::default();
+    let mut cfg = BlockLogConfig::default();
+    cfg.max_lookup_results = 100;
+    cfg.clamp();
+
+    let mut store = BlockLogStore::open(&backend, cfg.clone());
+    let w0 = store.dict.intern_world("minecraft:overworld", "world");
+    let w1 = store.dict.intern_world("minecraft:the_nether", "world_nether");
+    let alice = store.dict.intern_cause("Alice");
+    let stone = store.dict.intern_symbol("minecraft:stone");
+
+    // 1. World 0 ancient segment: t = 500..599 (100 events).
+    for i in 0..100 {
+        store.record(w0, 500 + i, alice, i as i32, 64, 0, ActionKind::BlockBreak, stone, AIR_SYMBOL_ID, 0, String::new());
+    }
+    store.seal_world(&mut backend, w0).unwrap();
+
+    // 2. World 0 wide segment: 120 older events at t = 1100..1219 + 1 newer event at t = 2000.
+    for i in 0..120 {
+        store.record(w0, 1100 + i, alice, i as i32, 64, 1, ActionKind::BlockBreak, stone, AIR_SYMBOL_ID, 0, String::new());
+    }
+    store.record(w0, 2000, alice, 0, 64, 1, ActionKind::BlockBreak, stone, AIR_SYMBOL_ID, 0, String::new());
+    store.seal_world(&mut backend, w0).unwrap();
+
+    // 3. World 1 segment: 100 events at t = 1500..1599 (newer than w0's 1100..1219, older than 2000).
+    for i in 0..100 {
+        store.record(w1, 1500 + i, alice, i as i32, 64, 2, ActionKind::BlockBreak, stone, AIR_SYMBOL_ID, 0, String::new());
+    }
+    store.seal_world(&mut backend, w1).unwrap();
+
+    // Query across all worlds (sealed segments only, no hot events):
+    // Must scan w0 wide (max_time=2000) AND w1 (max_time=1599), return t=2000 + 99 from w1 (1599..1501),
+    // and early-exit before scanning w0 ancient (max_time=599 < 1501).
+    let args: Vec<String> = ["t:10h", "r:#global"].iter().map(|s| (*s).to_string()).collect();
+    let q_sealed = parse_query(&args, None, &store.dict, &cfg, 3000, QueryMode::Lookup).unwrap();
+    let job_sealed = store.query_sync(&backend, q_sealed);
+    assert_eq!(job_sealed.matches.len(), 100);
+    assert!(job_sealed.truncated);
+    assert_eq!(job_sealed.scanned_segments, 2, "ancient segment must be skipped via early-exit");
+    assert_eq!(job_sealed.matches[0].time_sec, 2000);
+    assert_eq!(job_sealed.matches[0].world_id, w0);
+    assert_eq!(job_sealed.matches[1].time_sec, 1599);
+    assert_eq!(job_sealed.matches[1].world_id, w1);
+    assert_eq!(job_sealed.matches[99].time_sec, 1501);
+    assert_eq!(job_sealed.matches[99].world_id, w1);
+
+    // Now add hot events in both worlds: w0 has 100 older hot events (2100..2199), w1 has 60 newer hot events (2500..2559).
+    for i in 0..100 {
+        store.record(w0, 2100 + i, alice, i as i32, 64, 3, ActionKind::BlockBreak, stone, AIR_SYMBOL_ID, 0, String::new());
+    }
+    for i in 0..60 {
+        store.record(w1, 2500 + i, alice, i as i32, 64, 4, ActionKind::BlockBreak, stone, AIR_SYMBOL_ID, 0, String::new());
+    }
+    let q_hot = parse_query(&args, None, &store.dict, &cfg, 3000, QueryMode::Lookup).unwrap();
+    let job_hot = store.query_sync(&backend, q_hot);
+    assert_eq!(job_hot.matches.len(), 100);
+    assert!(job_hot.truncated);
+    assert_eq!(job_hot.scanned_segments, 0, "hot buffers alone satisfy top-100; all sealed segments skipped");
+    assert_eq!(job_hot.matches[0].time_sec, 2559);
+    assert_eq!(job_hot.matches[0].world_id, w1);
+    assert_eq!(job_hot.matches[59].time_sec, 2500);
+    assert_eq!(job_hot.matches[59].world_id, w1);
+    assert_eq!(job_hot.matches[60].time_sec, 2199);
+    assert_eq!(job_hot.matches[60].world_id, w0);
+    assert_eq!(job_hot.matches[99].time_sec, 2160);
+    assert_eq!(job_hot.matches[99].world_id, w0);
+}
+
+#[test]
+fn purge_optimize_repacks_boundary_segment_rewrites_chunked_wal_and_prunes_rollbacks() {
+    let mut backend = MemFileBackend::default();
+    let cfg = BlockLogConfig::default();
+    let mut store = BlockLogStore::open(&backend, cfg.clone());
+    let wid = store.dict.intern_world("minecraft:overworld", "world");
+    let alice = store.dict.intern_cause("Alice");
+    let stone = store.dict.intern_symbol("minecraft:stone");
+
+    let cutoff = 1_700_005_000i64;
+
+    // Segment 0: entirely older than cutoff (50 events, seq 1..=50).
+    let mut old_seqs = Vec::new();
+    for i in 0..50 {
+        old_seqs.push(store.record(wid, cutoff - 1000 + i, alice, i as i32, 64, 0, ActionKind::BlockBreak, stone, AIR_SYMBOL_ID, 0, String::new()));
+    }
+    store.seal_world(&mut backend, wid).unwrap();
+
+    // Segment 1: straddles cutoff (30 old + 40 surviving, seq 51..=120).
+    let mut boundary_old_seqs = Vec::new();
+    for i in 0..30 {
+        boundary_old_seqs.push(store.record(wid, cutoff - 100 + i, alice, i as i32, 64, 1, ActionKind::BlockBreak, stone, AIR_SYMBOL_ID, 0, String::new()));
+    }
+    let mut boundary_keep_seqs = Vec::new();
+    for i in 0..40 {
+        boundary_keep_seqs.push(store.record(wid, cutoff + i, alice, i as i32, 64, 1, ActionKind::BlockBreak, stone, AIR_SYMBOL_ID, 0, String::new()));
+    }
+    store.seal_world(&mut backend, wid).unwrap();
+
+    // Hot buffer: 500 old + 4,500 surviving (> WAL_FRAME_CHUNK_EVENTS=4,096) to exercise chunked WAL rewrite on purge.
+    for i in 0..500 {
+        store.record(wid, cutoff - 500 + i, alice, (i % 64) as i32, 64, 2, ActionKind::BlockBreak, stone, AIR_SYMBOL_ID, 0, String::new());
+    }
+    for i in 0..4_500 {
+        store.record(wid, cutoff + 100 + (i / 100), alice, (i % 64) as i32, 64, 3, ActionKind::BlockBreak, stone, AIR_SYMBOL_ID, 0, String::new());
+    }
+    store.flush_wal(&mut backend).unwrap();
+
+    // Mark seq_ids in both dropped and surviving ranges as rolled back.
+    store.mark_rolled_back(&mut backend, wid, &[old_seqs[0], boundary_old_seqs[0], boundary_keep_seqs[0]]).unwrap();
+    assert!(store.is_rolled_back(wid, old_seqs[0]));
+    assert!(store.is_rolled_back(wid, boundary_old_seqs[0]));
+    assert!(store.is_rolled_back(wid, boundary_keep_seqs[0]));
+
+    let rep = store.purge(&mut backend, cutoff, Some(wid), true).unwrap();
+    assert_eq!(rep.segments_dropped, 1);
+    assert_eq!(rep.segments_repacked, 1);
+    assert_eq!(rep.events_removed, 50 + 30 + 500);
+    assert_eq!(store.stats().segment_count, 1);
+    assert_eq!(store.stats().hot_events, 4_500);
+    assert_eq!(store.stats().total_events, 40 + 4_500);
+
+    // Reopen from storage to verify repacked segment, chunked WAL, and pruned rollback ledger persisted cleanly.
+    let reopened = BlockLogStore::open(&backend, cfg);
+    assert_eq!(reopened.stats().segment_count, 1);
+    assert_eq!(reopened.stats().hot_events, 4_500);
+    assert_eq!(reopened.stats().total_events, 40 + 4_500);
+    assert!(!reopened.is_rolled_back(wid, old_seqs[0]), "dropped segment rollback marker should be pruned");
+    assert!(!reopened.is_rolled_back(wid, boundary_old_seqs[0]), "dropped boundary prefix rollback marker should be pruned");
+    assert!(reopened.is_rolled_back(wid, boundary_keep_seqs[0]), "surviving rollback marker must be preserved");
+}
+
+#[test]
+fn granular_lookup_permission_mask_enforcement() {
+    use blocklog_core::query::{LOOKUP_PERMISSION_MASKS, apply_lookup_permission_mask};
+
+    // Every ActionKind bit must be represented by at least one granular lookup permission node.
+    let union_mask = LOOKUP_PERMISSION_MASKS.iter().fold(0u32, |acc, &(_, m)| acc | m);
+    assert_eq!(union_mask, ActionKind::ALL_MASK);
+
+    let cfg = BlockLogConfig::default();
+    let store = BlockLogStore::open(&MemFileBackend::default(), cfg.clone());
+    let now = 1_700_000_000;
+
+    let chat_mask = LOOKUP_PERMISSION_MASKS
+        .iter()
+        .find(|&&(n, _)| n == "coreprotect.lookup.chat")
+        .unwrap()
+        .1;
+    let block_mask = LOOKUP_PERMISSION_MASKS
+        .iter()
+        .find(|&&(n, _)| n == "coreprotect.lookup.block")
+        .unwrap()
+        .1;
+
+    // 1. No permissions at all -> rejected.
+    let mut q_none = parse_query(&["t:1h".into()], None, &store.dict, &cfg, now, QueryMode::Lookup).unwrap();
+    assert!(apply_lookup_permission_mask(&mut q_none, 0).is_err());
+
+    // 2. Implicit lookup with only `coreprotect.lookup.chat` -> narrowed to PlayerChat.
+    let mut q_implicit = parse_query(&["t:1h".into()], None, &store.dict, &cfg, now, QueryMode::Lookup).unwrap();
+    assert!(!q_implicit.explicit_action_filter);
+    apply_lookup_permission_mask(&mut q_implicit, chat_mask).unwrap();
+    assert_eq!(q_implicit.action_mask, ActionKind::PlayerChat.bit());
+
+    // 3. Explicit `a:chat` with chat perm -> allowed.
+    let mut q_chat = parse_query(&["t:1h".into(), "a:chat".into()], None, &store.dict, &cfg, now, QueryMode::Lookup).unwrap();
+    assert!(q_chat.explicit_action_filter);
+    assert!(apply_lookup_permission_mask(&mut q_chat, chat_mask).is_ok());
+
+    // 4. Explicit `a:block` or `a:chat,command` with only chat perm -> rejected.
+    let mut q_block = parse_query(&["t:1h".into(), "a:block".into()], None, &store.dict, &cfg, now, QueryMode::Lookup).unwrap();
+    assert!(apply_lookup_permission_mask(&mut q_block, chat_mask).is_err());
+    let mut q_mixed = parse_query(&["t:1h".into(), "a:chat,command".into()], None, &store.dict, &cfg, now, QueryMode::Lookup).unwrap();
+    assert!(apply_lookup_permission_mask(&mut q_mixed, chat_mask).is_err());
+
+    // 5. Full `coreprotect.lookup` (ALL_MASK) allows everything unchanged.
+    let mut q_all = parse_query(&["t:1h".into(), "a:block,chat".into()], None, &store.dict, &cfg, now, QueryMode::Lookup).unwrap();
+    apply_lookup_permission_mask(&mut q_all, ActionKind::ALL_MASK).unwrap();
+    assert_eq!(q_all.action_mask, block_mask & !ActionKind::BlockInteract.bit() & !ActionKind::SignText.bit() | ActionKind::PlayerChat.bit());
+}
