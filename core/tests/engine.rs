@@ -445,10 +445,17 @@ fn wal_replay_deduplicates_already_sealed_events_after_crash_mid_seal() {
         );
     }
     store.flush_wal(&mut backend).unwrap();
-    let new_wal = backend.read_file(&wal_path(wid)).unwrap();
-    let mut combined_wal = stale_wal;
+    let active_name = wal_files(&backend, wid)
+        .into_iter()
+        .next()
+        .expect("rotated WAL generation must exist after post-seal flush");
+    let active_wal = format!("w/{wid}/{active_name}");
+    let new_wal = backend.read_file(&active_wal).unwrap();
+    let mut combined_wal = stale_wal.clone();
     combined_wal.extend_from_slice(&new_wal);
-    backend.write_file(&wal_path(wid), combined_wal).unwrap();
+    backend.write_file(&active_wal, combined_wal).unwrap();
+    // Also restore the pre-rotation WAL as if its unlink never completed.
+    backend.write_file(&wal_path(wid), stale_wal).unwrap();
 
     // Reopening must replay ONLY the 2 unsealed events, not duplicate the 5 sealed ones.
     let reopened = BlockLogStore::open(&backend, cfg);
@@ -2662,4 +2669,180 @@ fn equal_base_seal_session_rotates_fresh_generation_and_protects_old_and_pending
     drive_idle(&mut recovered, &mut backend);
     let reopened = BlockLogStore::open(&backend, cfg);
     assert_eq!(reopened.stats().total_events, 9121);
+}
+
+/// Wrapper backend that fails `write_file` when targeting a specific path once.
+struct FailWritePathBackend<'a> {
+    inner: &'a mut MemFileBackend,
+    fail_path: &'static str,
+    armed: bool,
+}
+
+impl FileBackend for FailWritePathBackend<'_> {
+    fn read_file(&self, path: &str) -> Option<Vec<u8>> {
+        self.inner.read_file(path)
+    }
+    fn write_file(&mut self, path: &str, data: Vec<u8>) -> Result<(), String> {
+        if self.armed && path == self.fail_path {
+            self.armed = false;
+            return Err(format!("simulated write failure on {path}"));
+        }
+        self.inner.write_file(path, data)
+    }
+    fn append_file(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
+        self.inner.append_file(path, data)
+    }
+    fn remove_file(&mut self, path: &str) -> bool {
+        self.inner.remove_file(path)
+    }
+    fn list_files(&self, prefix: &str) -> Vec<String> {
+        self.inner.list_files(prefix)
+    }
+}
+
+/// When `seal_world` fails during `drive_dict` or `drive_manifest` after the
+/// segment file has already been written, the sealed WAL generation must stay
+/// in `protected_wal_paths()`, survive a subsequent WAL rewrite and crash
+/// reopen with zero data loss, and be cleanly unlinked once `drive_manifest`
+/// eventually commits.
+#[test]
+fn seal_world_protects_wals_when_dict_or_manifest_fails() {
+    for fail_target in ["dict.bin", "manifest.bin"] {
+        let mut backend = MemFileBackend::default();
+        let cfg = BlockLogConfig {
+            segment_target_events: 100_000,
+            ..Default::default()
+        };
+        let mut store = BlockLogStore::open(&backend, cfg.clone());
+        let wid = store.dict.intern_world("minecraft:overworld", "world");
+        let eve = store.dict.intern_cause("Eve");
+        let stone = store.dict.intern_symbol("minecraft:stone");
+        let base_t = 1_700_000_000i64;
+
+        record_burst(&mut store, wid, eve, stone, base_t, 64);
+        store.flush_wal(&mut backend).unwrap();
+        let sealed_wal = wal_path(wid);
+        let sealed_wal_bytes = backend
+            .read_file(&sealed_wal)
+            .expect("initial WAL must exist before seal_world");
+
+        // Dirty dict as well so the `dict.bin` failure case actually attempts
+        // a dict write during `seal_world`.
+        let bob = store.dict.intern_cause("Bob");
+        record_burst(&mut store, wid, bob, stone, base_t + 64, 16);
+        // Append the 16 new events to the initial WAL without driving dict/manifest.
+        loop {
+            match store.step_maintenance(&mut backend, true).unwrap() {
+                MaintenanceStep::WalAppended { .. } => break,
+                MaintenanceStep::DictEncodeProgress { .. } => {
+                    // Re-dirty dict if it happened to run before WalAppended.
+                    let _ = store.dict.intern_cause("Carol");
+                }
+                MaintenanceStep::Idle => break,
+                _ => {}
+            }
+        }
+        let sealed_wal_bytes_after = backend
+            .read_file(&sealed_wal)
+            .expect("initial WAL must contain all 80 events");
+        assert!(sealed_wal_bytes_after.len() > sealed_wal_bytes.len());
+
+        // Trigger `seal_world` while `fail_target` fails to persist.
+        let err = {
+            let mut failing = FailWritePathBackend {
+                inner: &mut backend,
+                fail_path: fail_target,
+                armed: true,
+            };
+            store
+                .seal_world(&mut failing, wid)
+                .expect_err("seal_world must surface dict/manifest failure")
+        };
+        assert!(err.contains(fail_target), "unexpected error: {err}");
+
+        // Sealed WAL must remain protected and intact on disk.
+        assert!(
+            store.protected_wal_paths(wid).contains(&sealed_wal),
+            "{fail_target}: sealed WAL must be in protected_wal_paths()"
+        );
+        assert_eq!(
+            backend.read_file(&sealed_wal).as_deref(),
+            Some(sealed_wal_bytes_after.as_slice()),
+            "{fail_target}: sealed WAL must remain byte-identical on disk"
+        );
+
+        // Record post-seal events and force a WAL rewrite; the rewrite must use
+        // a fresh generation and MUST NOT unlink the protected sealed WAL.
+        record_burst(&mut store, wid, eve, stone, base_t + 100, 12);
+        {
+            let mut failing = FailOnceAppendBackend {
+                inner: &mut backend,
+                fail_next_append: true,
+            };
+            let mut saw_err = false;
+            for _ in 0..16 {
+                match store.step_durability(&mut failing) {
+                    Err(_) => {
+                        saw_err = true;
+                        break;
+                    }
+                    Ok(MaintenanceStep::Idle) => break,
+                    Ok(_) => {}
+                }
+            }
+            assert!(saw_err, "{fail_target}: failed append should poison post-seal WAL");
+        }
+        // Drive the WAL rewrite to completion, stopping before manifest commits.
+        let mut rewrite_done = false;
+        for _ in 0..32 {
+            match store.step_durability(&mut backend).unwrap() {
+                MaintenanceStep::WalRewriteProgress { done: true, .. } => {
+                    rewrite_done = true;
+                    break;
+                }
+                MaintenanceStep::ManifestEncodeProgress { .. } => {
+                    panic!("{fail_target}: manifest must not commit before WAL rewrite");
+                }
+                MaintenanceStep::Idle => break,
+                _ => {}
+            }
+        }
+        assert!(rewrite_done, "{fail_target}: post-seal WAL rewrite must complete");
+        assert!(
+            store.protected_wal_paths(wid).contains(&sealed_wal),
+            "{fail_target}: sealed WAL must stay protected across WAL rewrite"
+        );
+        assert_eq!(
+            backend.read_file(&sealed_wal).as_deref(),
+            Some(sealed_wal_bytes_after.as_slice()),
+            "{fail_target}: WAL rewrite must not unlink or alter protected sealed WAL"
+        );
+
+        // Simulate crash before manifest.bin commits: reopening from `backend`
+        // must recover all 80 + 12 = 92 events with zero loss.
+        let crashed_reopen = BlockLogStore::open(&backend, cfg.clone());
+        assert_eq!(
+            crashed_reopen.stats().total_events,
+            92,
+            "{fail_target}: crash reopen must recover all sealed and post-seal events"
+        );
+
+        // Now let the live store finish driving dict + manifest cleanly:
+        // `pending_wal_removals` must drain and unlink the old sealed WAL.
+        drive_idle(&mut store, &mut backend);
+        assert!(
+            !store.protected_wal_paths(wid).contains(&sealed_wal),
+            "{fail_target}: protected list must be empty after manifest commit"
+        );
+        assert!(
+            backend.read_file(&sealed_wal).is_none(),
+            "{fail_target}: sealed WAL must be unlinked once manifest commits"
+        );
+        let final_reopen = BlockLogStore::open(&backend, cfg);
+        assert_eq!(
+            final_reopen.stats().total_events,
+            92,
+            "{fail_target}: post-commit reopen must retain all 92 events"
+        );
+    }
 }

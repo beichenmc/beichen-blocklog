@@ -952,7 +952,7 @@ impl BlockLogStore {
     /// WAL file paths for `wid` that still back unmanifested sealed/sealing
     /// events and must not be unlinked until `drain_pending_wal_removals`
     /// runs after a clean manifest commit.
-    fn protected_wal_paths(&self, wid: u16) -> Vec<String> {
+    pub fn protected_wal_paths(&self, wid: u16) -> Vec<String> {
         let mut protected = Vec::new();
         if let Some(sess) = &self.seal_session
             && sess.world_id == wid
@@ -1526,6 +1526,9 @@ impl BlockLogStore {
                 return Ok(None);
             }
             remove_paths.push(wal_path_for_base(world_id, entry.wal_base_seq));
+            if let Some(rb) = entry.rewrite_base_seq {
+                remove_paths.push(wal_path_for_base(world_id, rb));
+            }
             entry.next_seg_seq
         };
         // In-flight incremental encodes snapshot segment/dict state this
@@ -1563,9 +1566,18 @@ impl BlockLogStore {
         drop(saved_manifest_enc);
         // Segment bytes are written; commit the hot/WAL state reset that
         // used to happen before encoding (a failed seal above leaves the
-        // flushed indices and rewrite state exactly as they were).
+        // flushed indices and rewrite state exactly as they were). Rotate
+        // `wal_base_seq` past the prior generation and register all old WAL
+        // paths in `pending_wal_removals` BEFORE driving `dict.bin` and
+        // `manifest.bin` so a failure in either keeps those WALs protected
+        // against rewrites/reopens until a later clean manifest commit drains
+        // them.
         if let Some(entry) = self.hot.get_mut(&world_id) {
+            let prev_base = entry
+                .rewrite_base_seq
+                .map_or(entry.wal_base_seq, |rb| entry.wal_base_seq.max(rb));
             entry.next_seg_seq = seq.saturating_add(1);
+            entry.wal_base_seq = prev_base.saturating_add(1).max(entry.next_seq_id);
             entry.wal_flushed_len = 0;
             entry.wal_bytes = 0;
             entry.wal_needs_rewrite = false;
@@ -1574,16 +1586,24 @@ impl BlockLogStore {
             entry.rewrite_len = 0;
             entry.rewrite_base_seq = None;
         }
+        for path in remove_paths {
+            if !path.is_empty()
+                && !self
+                    .pending_wal_removals
+                    .iter()
+                    .any(|(w, p)| *w == world_id && p == &path)
+            {
+                self.pending_wal_removals.push((world_id, path));
+            }
+        }
         self.segments.push(meta.clone());
         self.manifest_dirty = true;
         self.drive_dict(backend)?;
         // Persist manifest BEFORE unlinking WAL so a crash mid-seal never loses events;
-        // if a crash occurs after manifest write and before WAL unlink, `open()` deduplicates
+        // `drive_manifest` drains `pending_wal_removals` once `manifest.bin` commits cleanly.
+        // If a crash occurs after manifest write and before WAL unlink, `open()` deduplicates
         // WAL events by `seq_id > max_sealed_seq_id`.
         self.drive_manifest(backend)?;
-        for path in &remove_paths {
-            backend.remove_file(path);
-        }
         Ok(Some(meta))
     }
 
