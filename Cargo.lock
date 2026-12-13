@@ -44,7 +44,7 @@ dependencies = [
 
 [[package]]
 name = "blocklog"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "beichen-plugin-bindings",
  "beichen-plugin-fmt",
@@ -55,7 +55,7 @@ dependencies = [
 
 [[package]]
 name = "blocklog-core"
-version = "0.1.4"
+version = "0.1.5"
 dependencies = [
  "crc32fast",
  "flate2",

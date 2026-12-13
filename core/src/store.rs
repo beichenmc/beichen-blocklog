@@ -204,9 +204,9 @@ pub struct PurgeReport {
 #[derive(Debug, Clone)]
 pub struct ScanJob {
     pub query: LookupQuery,
-    /// Candidate `(world_id, seq)` pairs (sorted oldest-to-newest so `pop()` visits newest first)
-    /// whose Bloom filters & bounds matched `query`. Avoids cloning per-segment Bloom buffers.
-    pending_segments: Vec<(u16, u32)>,
+    /// Candidate `(world_id, seq, max_time)` tuples (sorted oldest-to-newest so `pop()` visits
+    /// newest first) whose Bloom filters & bounds matched `query`. Avoids cloning Bloom buffers.
+    pending_segments: Vec<(u16, u32, i64)>,
     /// Total candidate segments queued at start (for progress / stats).
     pub candidate_segments: usize,
     /// Total immutable segments skipped via Bloom / bounds pruning.
@@ -1647,9 +1647,9 @@ impl BlockLogStore {
         }
         // Sort ascending by `(max_time, last_seq_id)` so `pop()` from the end visits newest first.
         candidates.sort_unstable_by_key(|&(max_time, last_seq_id, _, _)| (max_time, last_seq_id));
-        let pending_segments: Vec<(u16, u32)> = candidates
+        let pending_segments: Vec<(u16, u32, i64)> = candidates
             .into_iter()
-            .map(|(_, _, world_id, seq)| (world_id, seq))
+            .map(|(max_time, _, world_id, seq)| (world_id, seq, max_time))
             .collect();
         let candidate_segments = pending_segments.len();
         // Freeze the snapshot: per-world high-water seqs and the exact
@@ -1789,15 +1789,24 @@ impl BlockLogStore {
         first_seq: u64,
         last_seq: u64,
     ) {
+        let mut added = false;
         for seg in &self.segments {
             if seg.world_id != wid || seg.last_seq_id < first_seq || seg.first_seq_id > last_seq {
                 continue;
             }
-            let id = (wid, seg.seq);
             // No segment is popped before both live stages finish.
-            if !job.pending_segments.contains(&id) {
-                job.pending_segments.push(id);
+            if !job
+                .pending_segments
+                .iter()
+                .any(|&(w, s, _)| w == wid && s == seg.seq)
+            {
+                job.pending_segments.push((wid, seg.seq, seg.max_time));
+                added = true;
             }
+        }
+        if added {
+            job.pending_segments
+                .sort_unstable_by_key(|&(w, s, max_time)| (max_time, s, w));
         }
     }
 
@@ -1928,7 +1937,22 @@ impl BlockLogStore {
 
         let budget = max_segments.max(1);
         for _ in 0..budget {
-            let Some((world_id, seq)) = job.pending_segments.pop() else {
+            // Once all live stages are scanned and the min-heap is full at `limit`,
+            // `job.matches[0]` holds the oldest kept event. Because `pending_segments`
+            // is sorted ascending by `max_time`, any remaining segment whose `max_time`
+            // is strictly older than `matches[0].time_sec` cannot displace any kept event.
+            if let Some(limit) = job.query.limit
+                && !job.query.count_only
+                && job.matches.len() >= limit
+                && let Some(min_kept_time) = job.matches.first().map(|e| e.time_sec)
+                && let Some(&(_, _, next_max_time)) = job.pending_segments.last()
+                && next_max_time < min_kept_time
+            {
+                job.truncated = true;
+                job.pending_segments.clear();
+                break;
+            }
+            let Some((world_id, seq, _)) = job.pending_segments.pop() else {
                 break;
             };
             job.scanned_segments += 1;
@@ -2295,6 +2319,11 @@ impl BlockLogStore {
                             entry.rewrite_base_seq = None;
                             HotAction::WorldDoneRemoveWals
                         } else if job.hot_removed_world > 0 {
+                            if entry.events.capacity() > HOT_EVENTS_GROW_STEP
+                                && entry.events.len() <= HOT_EVENTS_GROW_STEP
+                            {
+                                entry.events.shrink_to(HOT_EVENTS_GROW_STEP);
+                            }
                             // Survivors are re-encoded by the chunked
                             // scratch-generation WAL rewrite unit.
                             entry.wal_flushed_len = 0;
