@@ -213,26 +213,151 @@ pub struct ScanJob {
     pub pruned_segments: usize,
     /// Segments decoded so far.
     pub scanned_segments: usize,
-    /// Matching events accumulated so far (newest first).
+    /// Matching events accumulated so far. Under a `limit` this vector IS
+    /// the bounded top-k storage: a binary min-heap by `match_key`
+    /// (root = oldest/worst retained), maintained in place by
+    /// `absorb_scan_match`; `step_scan` sorts it newest-first only once
+    /// the job is done. Without a limit it stays in scan order until
+    /// that same completion sort. `#count` jobs never fill it.
     pub matches: Vec<ResolvedEvent>,
     /// Total count of matches (useful for `#count` or when `limit` truncates storage).
     pub total_matched: u64,
     /// True if `query.limit` stopped collection before all matching events/segments were scanned.
     pub truncated: bool,
-    /// Hot-scan progress. Stage 0 = seal-session remainder (if any), stage 1
-    /// = per-world hot buffers, stage 2 = done. `hot_pos` counts events
-    /// already examined from the *end* of the current buffer, so a hot
-    /// buffer of any size is drained `HOT_SCAN_CHUNK_EVENTS` at a time
-    /// instead of in one stepper call.
+    /// Hot-scan progress. Stage 0 = per-world live hot buffers, stage 1 =
+    /// seal-session remainder, stage 2 = sealed segments (and done).
+    /// Segments are only scanned once stages 0-1 have finished, so a
+    /// chunked hot buffer can never be jumped ahead of by older sealed
+    /// events when `limit` truncates the collection. `hot_pos` counts
+    /// events already examined from the *end of the frozen snapshot*
+    /// of the current source, so a hot buffer of any size is drained
+    /// `HOT_SCAN_CHUNK_EVENTS` at a time instead of in one stepper call,
+    /// and events appended after `start_scan` (past the frozen
+    /// high-water) are never examined by this job.
     hot_stage: u8,
-    hot_worlds: Vec<u16>,
+    hot_bounds: Vec<HotScanBound>,
     hot_world_idx: usize,
     hot_pos: usize,
+    /// Frozen seal-session remainder range `[begin, end)` at scan start.
+    session_bound: Option<SessionScanBound>,
+    /// Per-world snapshot high-water (`next_seq_id - 1` at scan start, or
+    /// the newest sealed seq for segment-only worlds), sorted by world.
+    /// Segment events above the high-water were recorded after the
+    /// snapshot (e.g. folded into a segment sealed mid-scan) and are
+    /// excluded.
+    world_max_seq: Vec<(u16, u64)>,
+    /// Inclusive `(world_id, from_seq, to_seq)` seq ranges already
+    /// examined from live hot / session sources. A segment sealed
+    /// mid-scan can re-present those events; the segment stage skips
+    /// seqs in these ranges so each snapshot event is counted once.
+    examined_ranges: Vec<(u16, u64, u64)>,
+}
+
+/// Frozen per-world live-hot snapshot: indices `[0, len)` of the buffer
+/// as of `start_scan`, spanning seqs `[first_seq, last_seq]`.
+#[derive(Debug, Clone, Copy)]
+struct HotScanBound {
+    world_id: u16,
+    len: usize,
+    first_seq: u64,
+    last_seq: u64,
+}
+
+/// Frozen seal-session remainder snapshot: indices `[begin, end)` of the
+/// session event vec as of `start_scan`, spanning seqs
+/// `[first_seq, last_seq]`. Indices stay valid while the session lives
+/// (its vec is never mutated, only consumed by cursor); if the session
+/// completes mid-scan its remaining chunks are re-enqueued as segments.
+#[derive(Debug, Clone, Copy)]
+struct SessionScanBound {
+    world_id: u16,
+    begin: usize,
+    end: usize,
+    first_seq: u64,
+    last_seq: u64,
+}
+
+fn match_key(time_sec: i64, seq_id: u64, world_id: u16) -> (i64, u64, u16) {
+    (time_sec, seq_id, world_id)
+}
+
+fn resolved_key(ev: &ResolvedEvent) -> (i64, u64, u16) {
+    match_key(ev.time_sec, ev.seq_id, ev.world_id)
+}
+
+/// Restore the min-heap invariant (smallest `match_key` at the root)
+/// after appending at `idx`. Swaps move `ResolvedEvent`s in place —
+/// string fields change hands by pointer, with no clone or allocation —
+/// so a push costs O(log n) comparisons/moves, never an O(n) rescan.
+fn sift_up_min_heap(matches: &mut [ResolvedEvent], mut idx: usize) {
+    while idx > 0 {
+        let parent = (idx - 1) / 2;
+        if resolved_key(&matches[parent]) <= resolved_key(&matches[idx]) {
+            break;
+        }
+        matches.swap(parent, idx);
+        idx = parent;
+    }
+}
+
+/// Restore the min-heap invariant after replacing the root at `idx`
+/// with a larger key. Same in-place, allocation-free swaps as
+/// `sift_up_min_heap`; O(log n) regardless of the retained `limit`.
+fn sift_down_min_heap(matches: &mut [ResolvedEvent], mut idx: usize) {
+    let len = matches.len();
+    loop {
+        let left = idx * 2 + 1;
+        if left >= len {
+            break;
+        }
+        let right = left + 1;
+        let child = if right < len && resolved_key(&matches[right]) < resolved_key(&matches[left]) {
+            right
+        } else {
+            left
+        };
+        if resolved_key(&matches[idx]) <= resolved_key(&matches[child]) {
+            break;
+        }
+        matches.swap(idx, child);
+        idx = child;
+    }
 }
 
 impl ScanJob {
     pub fn is_done(&self) -> bool {
         self.hot_stage >= 2 && self.pending_segments.is_empty()
+    }
+
+    /// Snapshot high-water seq for `wid`, if the world existed at scan start.
+    fn snapshot_max_seq(&self, wid: u16) -> Option<u64> {
+        self.world_max_seq
+            .binary_search_by_key(&wid, |&(w, _)| w)
+            .ok()
+            .map(|i| self.world_max_seq[i].1)
+    }
+
+    /// Record that seqs from `from_seq..=to_seq` of `wid` were examined
+    /// from a live source (hot buffer or session vec), extending the
+    /// contiguous-from-the-end range previously noted for that source.
+    fn note_examined(&mut self, wid: u16, from_seq: u64, to_seq: u64) {
+        if let Some(slot) = self
+            .examined_ranges
+            .iter_mut()
+            .find(|slot| slot.0 == wid && slot.2 == to_seq)
+        {
+            if from_seq < slot.1 {
+                slot.1 = from_seq;
+            }
+        } else {
+            self.examined_ranges.push((wid, from_seq, to_seq));
+        }
+    }
+
+    fn already_examined(&self, wid: u16, seq_id: u64) -> bool {
+        self.examined_ranges
+            .iter()
+            .any(|&(w, from, to)| w == wid && seq_id >= from && seq_id <= to)
     }
 }
 
@@ -689,15 +814,15 @@ impl BlockLogStore {
         {
             return false;
         }
-        let events = std::mem::take(&mut entry.events);
-        let old_base = entry.wal_base_seq;
-        let new_base = entry.next_seq_id;
-        let old_path = if new_base == old_base {
-            String::new()
-        } else {
-            wal_path_for_base(wid, old_base)
+        // `open` and rewrites select the greatest generation; rotate
+        // strictly past it even when a rewrite already used next_seq_id.
+        // No directory listing (or collision with a pending unlink).
+        let Some(next_base) = entry.wal_base_seq.checked_add(1) else {
+            return false;
         };
-        entry.wal_base_seq = new_base;
+        let old_path = wal_path_for_base(wid, entry.wal_base_seq);
+        let events = std::mem::take(&mut entry.events);
+        entry.wal_base_seq = next_base.max(entry.next_seq_id);
         entry.wal_flushed_len = 0;
         entry.wal_bytes = 0;
         entry.rewrite_base_seq = None;
@@ -738,13 +863,29 @@ impl BlockLogStore {
             return Err("seal session world missing from hot state".into());
         };
         let seq = entry.next_seg_seq;
-        let (meta, bytes) = encode_segment(
+        // The session was `take()`n above; every failure path below must
+        // put it back untouched (cursor, sealed counts and the segment
+        // seq unconsumed, `old_wal_path` still protecting the
+        // pre-rotation WAL) so the next maintenance unit retries the
+        // same chunk and a crash still replays the intact WAL. Dropping
+        // `sess` here would strand its unsealed remainder: no longer in
+        // the hot buffer, not yet in any listed segment.
+        let (meta, bytes) = match encode_segment(
             wid,
             seq,
             &sess.events[start..end],
             self.config.compression_level,
-        )?;
-        backend.write_file(&segment_path(wid, seq), bytes)?;
+        ) {
+            Ok(pair) => pair,
+            Err(e) => {
+                self.seal_session = Some(sess);
+                return Err(e);
+            }
+        };
+        if let Err(e) = backend.write_file(&segment_path(wid, seq), bytes) {
+            self.seal_session = Some(sess);
+            return Err(e);
+        }
         entry.next_seg_seq = seq.saturating_add(1);
         sess.cursor = end;
         sess.sealed_segments += 1;
@@ -985,16 +1126,16 @@ impl BlockLogStore {
                     // Pick a generation base no existing WAL file uses
                     // (first unused seq id, bumped past any abandoned
                     // scratch file a crashed attempt left behind).
-                    let mut candidate = entry.next_seq_id.max(1);
-                    let existing: Vec<u64> = backend
+                    let previous = backend
                         .list_files(&format!("w/{wid}"))
                         .iter()
                         .filter_map(|n| parse_wal_file_name(n))
-                        .collect();
-                    while existing.contains(&candidate) {
-                        candidate = candidate.saturating_add(1).max(1);
-                    }
-                    entry.rewrite_base_seq = Some(candidate);
+                        .fold(entry.wal_base_seq, u64::max);
+                    let Some(next) = previous.checked_add(1) else {
+                        entry.rewrite_active = false;
+                        return Err("WAL generation exhausted".into());
+                    };
+                    entry.rewrite_base_seq = Some(next.max(entry.next_seq_id));
                 } else {
                     entry.rewrite_base_seq = None;
                 }
@@ -1321,6 +1462,15 @@ impl BlockLogStore {
     ) -> Result<Option<SegmentMeta>, String> {
         let mut events: Vec<RawEvent> = Vec::new();
         let mut remove_paths: Vec<String> = Vec::new();
+        // Everything taken out of the store below is kept in locals until
+        // the segment bytes are durably written: on an encode/write
+        // failure the session (which `take()`n), the hot suffix, the
+        // pending WAL protections and the in-flight encode jobs are all
+        // restored untouched, the segment seq stays unconsumed and the
+        // WAL state is not reset, so a retry reseals the same events and
+        // a crash replays the still-intact WAL files exactly once.
+        let mut saved_session: Option<SealSession> = None;
+        let mut saved_pending: Vec<(u16, String)> = Vec::new();
         if self
             .seal_session
             .as_ref()
@@ -1329,12 +1479,36 @@ impl BlockLogStore {
             let sess = self.seal_session.take().unwrap();
             events.extend_from_slice(&sess.events[sess.cursor..]);
             if !sess.old_wal_path.is_empty() {
-                remove_paths.push(sess.old_wal_path);
+                remove_paths.push(sess.old_wal_path.clone());
             }
-            self.pending_wal_removals.retain(|(w, _)| *w != world_id);
+            // Pending removals for this world are protected until a
+            // manifest commits their segments. This seal's manifest drive
+            // commits them too, so fold their paths into `remove_paths`
+            // (unlinked only after that drive succeeds); keep the entries
+            // themselves so a failed seal restores the protection.
+            let mut kept: Vec<(u16, String)> = Vec::with_capacity(self.pending_wal_removals.len());
+            for entry in self.pending_wal_removals.drain(..) {
+                if entry.0 == world_id {
+                    if !entry.1.is_empty() {
+                        remove_paths.push(entry.1.clone());
+                    }
+                    saved_pending.push(entry);
+                } else {
+                    kept.push(entry);
+                }
+            }
+            self.pending_wal_removals = kept;
+            saved_session = Some(sess);
         }
+        let remainder_len = events.len();
         let seq = {
             let Some(entry) = self.hot.get_mut(&world_id) else {
+                self.pending_wal_removals.extend(saved_pending);
+                if let Some(sess) = saved_session.take()
+                    && sess.cursor < sess.events.len()
+                {
+                    self.seal_session = Some(sess);
+                }
                 if events.is_empty() {
                     return Ok(None);
                 }
@@ -1343,10 +1517,54 @@ impl BlockLogStore {
             let hot_events = std::mem::take(&mut entry.events);
             events.extend(hot_events);
             if events.is_empty() {
+                self.pending_wal_removals.extend(saved_pending);
+                if let Some(sess) = saved_session.take()
+                    && sess.cursor < sess.events.len()
+                {
+                    self.seal_session = Some(sess);
+                }
                 return Ok(None);
             }
             remove_paths.push(wal_path_for_base(world_id, entry.wal_base_seq));
-            let seq = entry.next_seg_seq;
+            entry.next_seg_seq
+        };
+        // In-flight incremental encodes snapshot segment/dict state this
+        // synchronous seal replaces; restart them fresh afterwards. They
+        // are only dropped once the segment write succeeds (below).
+        let saved_dict_enc = self.dict_enc.take();
+        let saved_manifest_enc = self.manifest_enc.take();
+        let meta = match encode_segment(world_id, seq, &events, self.config.compression_level)
+            .and_then(|(meta, bytes)| {
+                backend
+                    .write_file(&segment_path(world_id, seq), bytes)
+                    .map(|()| meta)
+            }) {
+            Ok(meta) => meta,
+            Err(e) => {
+                // `events` is [session-remainder clones, moved hot
+                // events]: split the hot suffix back into the buffer.
+                let hot_events = events.split_off(remainder_len.min(events.len()));
+                if let Some(entry) = self.hot.get_mut(&world_id) {
+                    entry.events = hot_events;
+                }
+                if let Some(sess) = saved_session
+                    && sess.cursor < sess.events.len()
+                {
+                    self.seal_session = Some(sess);
+                }
+                self.pending_wal_removals.extend(saved_pending);
+                self.dict_enc = saved_dict_enc;
+                self.manifest_enc = saved_manifest_enc;
+                return Err(e);
+            }
+        };
+        drop(saved_session);
+        drop(saved_dict_enc);
+        drop(saved_manifest_enc);
+        // Segment bytes are written; commit the hot/WAL state reset that
+        // used to happen before encoding (a failed seal above leaves the
+        // flushed indices and rewrite state exactly as they were).
+        if let Some(entry) = self.hot.get_mut(&world_id) {
             entry.next_seg_seq = seq.saturating_add(1);
             entry.wal_flushed_len = 0;
             entry.wal_bytes = 0;
@@ -1355,15 +1573,7 @@ impl BlockLogStore {
             entry.rewrite_cursor = 0;
             entry.rewrite_len = 0;
             entry.rewrite_base_seq = None;
-            seq
-        };
-        // In-flight incremental encodes snapshot segment/dict state this
-        // synchronous seal replaces; restart them fresh afterwards.
-        self.dict_enc = None;
-        self.manifest_enc = None;
-        let (meta, bytes) =
-            encode_segment(world_id, seq, &events, self.config.compression_level)?;
-        backend.write_file(&segment_path(world_id, seq), bytes)?;
+        }
         self.segments.push(meta.clone());
         self.manifest_dirty = true;
         self.drive_dict(backend)?;
@@ -1422,11 +1632,61 @@ impl BlockLogStore {
             .map(|(_, _, world_id, seq)| (world_id, seq))
             .collect();
         let candidate_segments = pending_segments.len();
-        let mut hot_worlds: Vec<u16> = match query.target_world_id() {
-            Some(wid) => vec![wid],
-            None => self.hot.keys().copied().collect(),
+        // Freeze the snapshot: per-world high-water seqs and the exact
+        // hot/session index ranges as of now. Events recorded after this
+        // point get seqs above the high-water and indices at/past the
+        // frozen lengths, so chunked `step_scan` calls never re-read the
+        // moving `events.len()` (which previously shifted the descending
+        // cursor and double-counted/skipped events on appends).
+        let mut world_max: BTreeMap<u16, u64> = BTreeMap::new();
+        for (&wid, st) in &self.hot {
+            world_max.insert(wid, st.next_seq_id.saturating_sub(1));
+        }
+        for seg in &self.segments {
+            let slot = world_max.entry(seg.world_id).or_insert(0);
+            *slot = (*slot).max(seg.last_seq_id);
+        }
+        let world_max_seq: Vec<(u16, u64)> = world_max.into_iter().collect();
+        let make_bound = |wid: u16, st: &WorldHotState| HotScanBound {
+            world_id: wid,
+            len: st.events.len(),
+            first_seq: st.events.first().map(|e| e.seq_id).unwrap_or(0),
+            last_seq: st.events.last().map(|e| e.seq_id).unwrap_or(0),
         };
-        hot_worlds.sort_unstable();
+        let mut hot_bounds: Vec<HotScanBound> = Vec::new();
+        match query.target_world_id() {
+            Some(wid) => {
+                if let Some(st) = self.hot.get(&wid)
+                    && !st.events.is_empty()
+                {
+                    hot_bounds.push(make_bound(wid, st));
+                }
+            }
+            None => {
+                for (&wid, st) in &self.hot {
+                    if !st.events.is_empty() {
+                        hot_bounds.push(make_bound(wid, st));
+                    }
+                }
+                hot_bounds.sort_unstable_by_key(|b| b.world_id);
+            }
+        }
+        let session_bound = self.seal_session.as_ref().and_then(|s| {
+            let applies = match query.target_world_id() {
+                None => true,
+                Some(w) => w == s.world_id,
+            };
+            if !applies || s.cursor >= s.events.len() {
+                return None;
+            }
+            Some(SessionScanBound {
+                world_id: s.world_id,
+                begin: s.cursor,
+                end: s.events.len(),
+                first_seq: s.events[s.cursor].seq_id,
+                last_seq: s.events[s.events.len() - 1].seq_id,
+            })
+        });
         ScanJob {
             query,
             pending_segments,
@@ -1437,28 +1697,101 @@ impl BlockLogStore {
             total_matched: 0,
             truncated: false,
             hot_stage: 0,
-            hot_worlds,
+            hot_bounds,
             hot_world_idx: 0,
             hot_pos: 0,
+            session_bound,
+            world_max_seq,
+            examined_ranges: Vec::new(),
         }
     }
 
+    /// Retain one matching event. With a `limit`, `matches` is a bounded
+    /// top-k by the global newest-first key `(time_sec, seq_id,
+    /// world_id)`, kept as an in-place binary min-heap (root = worst
+    /// retained) inside `matches` itself: a match arriving after the
+    /// buffer filled replaces the root in its existing slot only when
+    /// it is strictly newer, then sifts down — O(log limit) worst-case
+    /// per retained candidate, O(1) key comparison for a loser, and no
+    /// O(limit) rescan after a replacement (which an absurd limit such
+    /// as 1M would otherwise repeat for every late winner). Heap swaps
+    /// move `ResolvedEvent`s without cloning their strings, so the only
+    /// allocation on the winning path is the single `resolve`, and
+    /// losers are discarded before ever resolving. Scan order (hot
+    /// worlds, session, sealed segments) can therefore never let older
+    /// events crowd out newer ones merely because they were visited
+    /// first. Memory stays O(limit); without a limit every match is
+    /// retained (the historical unlimited contract). `#count` never
+    /// materializes resolved events.
     fn absorb_scan_match(&self, job: &mut ScanJob, wid: u16, ev: &RawEvent) {
-        if event_matches(wid, ev, &job.query) {
-            job.total_matched += 1;
-            if !job.query.count_only {
-                let capped = job.query.limit.is_some_and(|l| job.matches.len() >= l);
-                if !capped {
-                    job.matches.push(self.resolve(wid, ev));
-                } else {
-                    job.truncated = true;
-                }
+        if !event_matches(wid, ev, &job.query) {
+            return;
+        }
+        job.total_matched += 1;
+        if job.query.count_only {
+            return;
+        }
+        let Some(limit) = job.query.limit else {
+            job.matches.push(self.resolve(wid, ev));
+            return;
+        };
+        if limit == 0 {
+            job.truncated = true;
+            return;
+        }
+        let key = match_key(ev.time_sec, ev.seq_id, wid);
+        if job.matches.len() < limit {
+            job.matches.push(self.resolve(wid, ev));
+            let idx = job.matches.len() - 1;
+            sift_up_min_heap(&mut job.matches, idx);
+            return;
+        }
+        // Buffer full and at least one more match exists: the retained
+        // set is truncated regardless of whether this candidate wins.
+        job.truncated = true;
+        if key > resolved_key(&job.matches[0]) {
+            job.matches[0] = self.resolve(wid, ev);
+            sift_down_min_heap(&mut job.matches, 0);
+        }
+    }
+
+    /// Enqueue segments sealed *after* scan start whose seq ranges
+    /// intersect `[first_seq, last_seq]` of `wid` (a mid-scan seal moved
+    /// snapshot events from a live source into these files). Snapshot
+    /// pending segments and previously enqueued fallbacks are skipped;
+    /// the segment stage's high-water/examined-range filters keep the
+    /// result exactly-once. Range checks run before the membership
+    /// scans, so this costs one metadata pass per fallback only.
+    fn enqueue_fallback_segments(
+        &self,
+        job: &mut ScanJob,
+        wid: u16,
+        first_seq: u64,
+        last_seq: u64,
+    ) {
+        for seg in &self.segments {
+            if seg.world_id != wid || seg.last_seq_id < first_seq || seg.first_seq_id > last_seq {
+                continue;
+            }
+            let id = (wid, seg.seq);
+            // No segment is popped before both live stages finish.
+            if !job.pending_segments.contains(&id) {
+                job.pending_segments.push(id);
             }
         }
     }
 
-    /// Advance a [`ScanJob`] by scanning hot RAM buffers (first call) and up to
-    /// `max_segments` immutable `.bcp` segments. Returns `true` when finished.
+    /// Advance a [`ScanJob`] by at most `HOT_SCAN_CHUNK_EVENTS` live
+    /// (hot/session) events and up to `max_segments` immutable `.bcp`
+    /// segments. Returns `true` when finished. Live sources are scanned
+    /// against the frozen snapshot bounds taken by `start_scan` (never
+    /// the moving buffer lengths), and sealed segments are only touched
+    /// once the live stages have finished, so one call never scans a
+    /// whole hot buffer and a limit can never be filled by older sealed
+    /// events ahead of unscanned live ones. The guest also pauses
+    /// sealing while a scan is active; the fallback enqueues below keep
+    /// the result exactly-once even if a session seals to completion
+    /// between steps.
     pub fn step_scan<B: FileBackend>(
         &self,
         backend: &B,
@@ -1471,93 +1804,117 @@ impl BlockLogStore {
             return true;
         }
 
-        // Chunked hot scan: at most HOT_SCAN_CHUNK_EVENTS examined per call,
-        // newest-first across the seal-session remainder (stage 0) and then
-        // each hot buffer (stage 1). The guest pauses sealing while a scan
-        // is active, so buffers do not move under the scan.
         if job.hot_stage < 2 {
             let mut budget = HOT_SCAN_CHUNK_EVENTS;
             if job.hot_stage == 0 {
-                let session_range = self.seal_session.as_ref().and_then(|s| {
-                    let applies = match job.query.target_world_id() {
-                        None => true,
-                        Some(w) => w == s.world_id,
+                while budget > 0 && job.hot_world_idx < job.hot_bounds.len() {
+                    let bound = job.hot_bounds[job.hot_world_idx];
+                    let wid = bound.world_id;
+                    // A seal moves the whole buffer into a session. Follow
+                    // that allocation even if the new hot buffer has already
+                    // grown past the frozen length. A completed seal instead
+                    // leaves immutable segments for the fallback below.
+                    let original = |events: &[RawEvent]| {
+                        events.get(bound.len - 1).is_some_and(|e| e.seq_id == bound.last_seq)
                     };
-                    applies.then(|| (s.world_id, s.cursor, s.events.len()))
-                });
-                match session_range {
-                    Some((wid, begin, len)) => {
-                        while budget > 0 && job.hot_pos < len.saturating_sub(begin) {
-                            let idx = len - 1 - job.hot_pos;
-                            if idx < begin {
-                                break;
-                            }
-                            let ev = &self.seal_session.as_ref().unwrap().events[idx];
-                            self.absorb_scan_match(job, wid, ev);
-                            job.hot_pos += 1;
-                            budget -= 1;
+                    let (events, gap) = if let Some(st) = self.hot.get(&wid)
+                        && original(&st.events)
+                    {
+                        (&st.events, self.hot_purge_gap(wid))
+                    } else if let Some(session) = self.seal_session.as_ref()
+                        && session.world_id == wid && original(&session.events)
+                    {
+                        (&session.events, None)
+                    } else {
+                        self.enqueue_fallback_segments(job, wid, bound.first_seq, bound.last_seq);
+                        job.hot_world_idx += 1;
+                        job.hot_pos = 0;
+                        continue;
+                    };
+                    while budget > 0 && job.hot_pos < bound.len {
+                        let idx = bound.len - 1 - job.hot_pos;
+                        if let Some((start, end)) = gap && idx >= start && idx < end {
+                            job.hot_pos = bound.len - start;
+                            continue;
                         }
-                        if job.hot_pos >= len.saturating_sub(begin) {
-                            job.hot_stage = 1;
+                        let ev = &events[idx];
+                        job.note_examined(wid, ev.seq_id, bound.last_seq);
+                        self.absorb_scan_match(job, wid, ev);
+                        job.hot_pos += 1;
+                        budget -= 1;
+                    }
+                    if job.hot_pos == bound.len {
+                        job.hot_world_idx += 1;
+                        job.hot_pos = 0;
+                    }
+                }
+                if job.hot_world_idx >= job.hot_bounds.len() {
+                    job.hot_stage = 1;
+                    job.hot_pos = 0;
+                }
+            }
+            if job.hot_stage == 1 {
+                match job.session_bound {
+                    Some(bound) => {
+                        let wid = bound.world_id;
+                        // The session vec is immutable while the session
+                        // lives, so frozen indices stay valid as its
+                        // cursor advances; the seq check confirms this is
+                        // still the snapshot session, not a later one.
+                        let ours = self.seal_session.as_ref().is_some_and(|s| {
+                            s.world_id == wid
+                                && s.events.len() == bound.end
+                                && s.events.get(bound.begin).map(|e| e.seq_id)
+                                    == Some(bound.first_seq)
+                        });
+                        if ours {
+                            let remaining = bound.end - bound.begin;
+                            while budget > 0 && job.hot_pos < remaining {
+                                let idx = bound.end - 1 - job.hot_pos;
+                                let ev = &self.seal_session.as_ref().unwrap().events[idx];
+                                job.note_examined(wid, ev.seq_id, bound.last_seq);
+                                self.absorb_scan_match(job, wid, ev);
+                                job.hot_pos += 1;
+                                budget -= 1;
+                            }
+                            if job.hot_pos >= remaining {
+                                job.hot_stage = 2;
+                                job.hot_pos = 0;
+                            }
+                        } else {
+                            // The session completed (or was folded into a
+                            // synchronous seal) mid-scan: its remaining
+                            // chunks are ordinary segments now. Enqueue
+                            // the ones intersecting the frozen range; the
+                            // examined-range filter skips any tail already
+                            // scanned from the session vec.
+                            self.enqueue_fallback_segments(job, wid, bound.first_seq, bound.last_seq);
+                            job.hot_stage = 2;
                             job.hot_pos = 0;
                         }
                     }
                     None => {
-                        job.hot_stage = 1;
+                        job.hot_stage = 2;
                         job.hot_pos = 0;
                     }
                 }
             }
-            if job.hot_stage == 1 {
-                while budget > 0 && job.hot_world_idx < job.hot_worlds.len() {
-                    let wid = job.hot_worlds[job.hot_world_idx];
-                    let Some(st) = self.hot.get(&wid) else {
-                        job.hot_world_idx += 1;
-                        job.hot_pos = 0;
-                        continue;
-                    };
-                    if job.hot_pos >= st.events.len() {
-                        job.hot_world_idx += 1;
-                        job.hot_pos = 0;
-                        continue;
-                    }
-                    let idx = st.events.len() - 1 - job.hot_pos;
-                    if let Some((gap_start, gap_end)) = self.hot_purge_gap(wid)
-                        && idx >= gap_start
-                        && idx < gap_end
-                    {
-                        // Jump straight past an uncollapsed mid-purge gap so
-                        // scans never see already-removed events.
-                        job.hot_pos = st.events.len() - gap_start;
-                        continue;
-                    }
-                    let ev = &st.events[idx];
-                    self.absorb_scan_match(job, wid, ev);
-                    job.hot_pos += 1;
-                    budget -= 1;
-                }
-                if job.hot_world_idx >= job.hot_worlds.len() {
-                    job.hot_stage = 2;
-                }
+            if job.hot_stage < 2 {
+                // Live stages still have unscanned events within the
+                // per-call budget: do not touch sealed segments yet.
+                return false;
             }
         }
 
         let budget = max_segments.max(1);
         for _ in 0..budget {
-            if let Some(limit) = job.query.limit
-                && !job.query.count_only
-                && job.matches.len() >= limit
-            {
-                if !job.pending_segments.is_empty() {
-                    job.truncated = true;
-                }
-                job.pending_segments.clear();
-                break;
-            }
             let Some((world_id, seq)) = job.pending_segments.pop() else {
                 break;
             };
             job.scanned_segments += 1;
+            let Some(max_seq) = job.snapshot_max_seq(world_id) else {
+                continue;
+            };
             let Some(bytes) = backend.read_file(&segment_path(world_id, seq)) else {
                 continue;
             };
@@ -1565,24 +1922,22 @@ impl BlockLogStore {
                 continue;
             };
             for ev in events.iter().rev() {
-                if event_matches(world_id, ev, &job.query) {
-                    job.total_matched += 1;
-                    if !job.query.count_only {
-                        let capped = job.query.limit.is_some_and(|l| job.matches.len() >= l);
-                        if !capped {
-                            job.matches.push(self.resolve(world_id, ev));
-                        } else {
-                            job.truncated = true;
-                        }
-                    }
+                if ev.seq_id > max_seq || job.already_examined(world_id, ev.seq_id) {
+                    continue;
                 }
+                self.absorb_scan_match(job, world_id, ev);
             }
         }
 
         if job.is_done() && job.matches.len() > 1 {
-            // Ensure deterministic newest-first order across multiple worlds/segments.
-            job.matches
-                .sort_by(|a, b| b.time_sec.cmp(&a.time_sec).then_with(|| b.seq_id.cmp(&a.seq_id)));
+            // Deterministic global newest-first order: the bounded top-k
+            // already holds the right set under a limit; this sort (and
+            // the defensive truncate) only imposes the order. For
+            // count-only jobs `matches` is empty.
+            job.matches.sort_by(|a, b| {
+                match_key(b.time_sec, b.seq_id, b.world_id)
+                    .cmp(&match_key(a.time_sec, a.seq_id, a.world_id))
+            });
             if let Some(limit) = job.query.limit {
                 job.matches.truncate(limit);
             }

@@ -5,6 +5,11 @@ commands = ["co", "core", "coreprotect"]
 # Match op >= 2 fallback when no permission node is set.
 command-permission-op = 2
 
+# Publish the index and retire old generations only after the writer
+# has confirmed the preceding segments, dictionary and journal writes.
+[storage]
+commit-file = "manifest.bin"
+
 [limits]
 memory_mib = 64
 defer_periodic_after_ms = 15

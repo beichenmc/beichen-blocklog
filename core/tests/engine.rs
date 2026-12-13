@@ -1997,3 +1997,669 @@ fn step_durability_prioritizes_dict_wal_rollbacks_manifest_before_sealing_or_pur
     assert!(reopened.is_rolled_back(wid, 3));
     assert!(!reopened.is_rolled_back(wid, 4));
 }
+// ---------------------------------------------------------------------------
+// Playtest corrections: WAL seal failure atomicity + frozen scan snapshots.
+// ---------------------------------------------------------------------------
+
+/// Backend that fails the next `fail_left` segment-file writes, then
+/// delegates to an in-memory store. Used to inject encode/write failures
+/// at the exact moment a seal chunk is persisted.
+struct FailSegmentBackend {
+    inner: MemFileBackend,
+    fail_left: usize,
+}
+
+impl FileBackend for FailSegmentBackend {
+    fn read_file(&self, path: &str) -> Option<Vec<u8>> {
+        self.inner.read_file(path)
+    }
+    fn write_file(&mut self, path: &str, data: Vec<u8>) -> Result<(), String> {
+        if self.fail_left > 0 && path.contains("/seg_") {
+            self.fail_left -= 1;
+            return Err("injected segment write failure".into());
+        }
+        self.inner.write_file(path, data)
+    }
+    fn append_file(&mut self, path: &str, data: &[u8]) -> Result<(), String> {
+        self.inner.append_file(path, data)
+    }
+    fn remove_file(&mut self, path: &str) -> bool {
+        self.inner.remove_file(path)
+    }
+    fn list_files(&self, prefix: &str) -> Vec<String> {
+        self.inner.list_files(prefix)
+    }
+}
+
+fn record_span(
+    store: &mut BlockLogStore,
+    wid: u16,
+    actor: u32,
+    sym: u32,
+    t0: i64,
+    start_x: i32,
+    n: usize,
+) {
+    for i in 0..n {
+        store.record(
+            wid,
+            t0 + i as i64,
+            actor,
+            start_x + i as i32,
+            64,
+            0,
+            ActionKind::BlockBreak,
+            sym,
+            AIR_SYMBOL_ID,
+            0,
+            String::new(),
+        );
+    }
+}
+
+fn global_query(
+    store: &BlockLogStore,
+    cfg: &BlockLogConfig,
+    count_only: bool,
+) -> LookupQuery {
+    let args: Vec<String> = if count_only {
+        vec!["r:#global".into(), "#count".into()]
+    } else {
+        vec!["r:#global".into()]
+    };
+    // Keep the entire fixture inside the normal three-day lookup window.
+    parse_query(&args, None, &store.dict, cfg, 1_700_030_000, QueryMode::Lookup).unwrap()
+}
+
+#[test]
+fn seal_chunk_write_failure_restores_session_and_retry_reopens_exactly_once() {
+    let mut backend = FailSegmentBackend {
+        inner: MemFileBackend::default(),
+        fail_left: 0,
+    };
+    let cfg = BlockLogConfig::default();
+    let mut store = BlockLogStore::open(&backend, cfg.clone());
+    let wid = store.dict.intern_world("minecraft:overworld", "world");
+    let alice = store.dict.intern_cause("Alice");
+    let stone = store.dict.intern_symbol("minecraft:stone");
+    record_span(&mut store, wid, alice, stone, 1_700_000_000, 0, 3000);
+    store.flush_wal(&mut backend).unwrap();
+    store.request_seal(wid);
+
+    // The first chunk's segment write fails immediately.
+    backend.fail_left = 1;
+    assert!(store.maybe_seal_one(&mut backend).is_err());
+    // The taken session is restored untouched: still active, still the
+    // source of all 3000 events, and the pre-rotation WAL is intact.
+    assert!(store.has_seal_session());
+    assert_eq!(store.stats().total_events, 3000);
+    assert_eq!(store.stats().segment_count, 0);
+    assert!(backend.inner.read_file(&wal_path(wid)).is_some());
+    let count = store.query_sync(&backend, global_query(&store, &cfg, true));
+    assert_eq!(count.total_matched, 3000);
+    // A crash/reopen right after the failure replays the WAL exactly once.
+    let reopened = BlockLogStore::open(&backend, cfg.clone());
+    assert_eq!(reopened.stats().total_events, 3000);
+
+    // Retry now succeeds chunk by chunk; shutdown drives the rest.
+    let meta = store.maybe_seal_one(&mut backend).unwrap().unwrap();
+    assert_eq!(meta.event_count, 2048);
+    store.flush_on_shutdown(&mut backend).unwrap();
+    assert!(!store.has_seal_session());
+    assert_eq!(store.stats().total_events, 3000);
+    assert_eq!(store.stats().segment_count, 2);
+    // The old WAL generation is removed only after the manifest commit.
+    assert!(backend.inner.read_file(&wal_path(wid)).is_none());
+    let reopened = BlockLogStore::open(&backend, cfg.clone());
+    assert_eq!(reopened.stats().total_events, 3000);
+    assert_eq!(reopened.stats().segment_count, 2);
+    assert_eq!(reopened.stats().hot_events, 0);
+}
+
+#[test]
+fn seal_world_write_failure_restores_hot_and_session_and_retry() {
+    // Hot-only variant.
+    let mut backend = FailSegmentBackend {
+        inner: MemFileBackend::default(),
+        fail_left: 0,
+    };
+    let cfg = BlockLogConfig::default();
+    let mut store = BlockLogStore::open(&backend, cfg.clone());
+    let wid = store.dict.intern_world("minecraft:overworld", "world");
+    let alice = store.dict.intern_cause("Alice");
+    let stone = store.dict.intern_symbol("minecraft:stone");
+    record_span(&mut store, wid, alice, stone, 1_700_000_000, 0, 120);
+    store.flush_wal(&mut backend).unwrap();
+
+    backend.fail_left = 1;
+    assert!(store.seal_world(&mut backend, wid).is_err());
+    assert_eq!(store.stats().total_events, 120);
+    assert_eq!(store.stats().hot_events, 120);
+    assert_eq!(store.stats().segment_count, 0);
+    let count = store.query_sync(&backend, global_query(&store, &cfg, true));
+    assert_eq!(count.total_matched, 120);
+    let reopened = BlockLogStore::open(&backend, cfg.clone());
+    assert_eq!(reopened.stats().total_events, 120);
+
+    let meta = store.seal_world(&mut backend, wid).unwrap().unwrap();
+    assert_eq!(meta.event_count, 120);
+    let reopened = BlockLogStore::open(&backend, cfg.clone());
+    assert_eq!(reopened.stats().total_events, 120);
+    assert_eq!(reopened.stats().segment_count, 1);
+    assert_eq!(reopened.stats().hot_events, 0);
+
+    // Mid-session variant: one chunk sealed, remainder plus fresh hot
+    // events must survive a failed synchronous fold-in seal.
+    let mut backend = FailSegmentBackend {
+        inner: MemFileBackend::default(),
+        fail_left: 0,
+    };
+    let mut store = BlockLogStore::open(&backend, cfg.clone());
+    let wid = store.dict.intern_world("minecraft:overworld", "world");
+    let alice = store.dict.intern_cause("Alice");
+    let stone = store.dict.intern_symbol("minecraft:stone");
+    record_span(&mut store, wid, alice, stone, 1_700_000_000, 0, 3000);
+    store.flush_wal(&mut backend).unwrap();
+    store.request_seal(wid);
+    store.maybe_seal_one(&mut backend).unwrap().unwrap(); // 2048 sealed, 952 in session
+    record_span(&mut store, wid, alice, stone, 1_700_003_000, 3000, 10);
+
+    backend.fail_left = 1;
+    assert!(store.seal_world(&mut backend, wid).is_err());
+    assert!(store.has_seal_session());
+    assert_eq!(store.stats().total_events, 3010);
+    let count = store.query_sync(&backend, global_query(&store, &cfg, true));
+    assert_eq!(count.total_matched, 3010);
+
+    let meta = store.seal_world(&mut backend, wid).unwrap().unwrap();
+    assert_eq!(meta.event_count, 962); // 952 session remainder + 10 hot
+    let reopened = BlockLogStore::open(&backend, cfg.clone());
+    assert_eq!(reopened.stats().total_events, 3010);
+}
+
+#[test]
+fn scan_snapshot_ignores_appends_between_steps_and_counts_once() {
+    let backend = MemFileBackend::default();
+    let cfg = BlockLogConfig::default();
+    let mut store = BlockLogStore::open(&backend, cfg.clone());
+    let wid = store.dict.intern_world("minecraft:overworld", "world");
+    let alice = store.dict.intern_cause("Alice");
+    let stone = store.dict.intern_symbol("minecraft:stone");
+    record_span(&mut store, wid, alice, stone, 1_700_000_000, 0, 5000);
+
+    // #count over 4097+ hot records with appends between steps: the
+    // frozen high-water excludes post-snapshot appends and the
+    // descending cursor never re-reads the moving buffer length.
+    let mut job = store.start_scan(global_query(&store, &cfg, true));
+    assert!(!store.step_scan(&backend, &mut job, 2));
+    assert_eq!(job.total_matched, 4096, "one step examines one bounded chunk");
+    record_span(&mut store, wid, alice, stone, 1_700_005_000, 5000, 100);
+    while !store.step_scan(&backend, &mut job, 2) {}
+    assert_eq!(job.total_matched, 5000);
+    assert!(job.matches.is_empty());
+
+    // Non-count scan: no duplicates, exactly the snapshot seq range.
+    let mut q = global_query(&store, &cfg, false);
+    q.limit = None;
+    let mut job = store.start_scan(q);
+    assert!(!store.step_scan(&backend, &mut job, 2));
+    record_span(&mut store, wid, alice, stone, 1_700_005_100, 5100, 50);
+    while !store.step_scan(&backend, &mut job, 2) {}
+    assert_eq!(job.matches.len(), 5100);
+    let mut seqs: Vec<u64> = job.matches.iter().map(|e| e.seq_id).collect();
+    seqs.sort_unstable();
+    assert_eq!(seqs, (1..=5100).collect::<Vec<u64>>());
+    assert_eq!(job.matches[0].seq_id, 5100);
+    assert_eq!(job.matches[5099].seq_id, 1);
+
+    // A fresh scan sees every append.
+    let fresh = store.query_sync(&backend, global_query(&store, &cfg, true));
+    assert_eq!(fresh.total_matched, 5150);
+}
+
+#[test]
+fn scan_limit_keeps_newest_hot_over_old_sealed_at_chunk_boundary() {
+    let mut backend = MemFileBackend::default();
+    let cfg = BlockLogConfig::default();
+    let mut store = BlockLogStore::open(&backend, cfg.clone());
+    let wid = store.dict.intern_world("minecraft:overworld", "world");
+    let alice = store.dict.intern_cause("Alice");
+    let stone = store.dict.intern_symbol("minecraft:stone");
+    // 100 old sealed events (seq 1..100), then 4500 newer hot events.
+    record_span(&mut store, wid, alice, stone, 1_700_000_000, 0, 100);
+    store.seal_world(&mut backend, wid).unwrap().unwrap();
+    record_span(&mut store, wid, alice, stone, 1_700_010_000, 100, 4500);
+
+    // Limit lands past the first 4096-event hot chunk: the old code
+    // filled the remaining slots from the sealed segment in the same
+    // step and discarded the still-unscanned newer hot events.
+    let mut q = global_query(&store, &cfg, false);
+    q.limit = Some(4150);
+    let job = store.query_sync(&backend, q);
+    assert_eq!(job.total_matched, 4600);
+    assert!(job.truncated);
+    assert_eq!(job.matches.len(), 4150);
+    assert!(
+        job.matches.iter().all(|e| e.seq_id > 100),
+        "no old sealed event may crowd out a newer hot event"
+    );
+    assert_eq!(job.matches[0].seq_id, 4600);
+    assert_eq!(job.matches[4149].seq_id, 451);
+    assert!(job
+        .matches
+        .windows(2)
+        .all(|w| w[0].time_sec > w[1].time_sec));
+}
+
+#[test]
+fn scan_limit_is_global_newest_first_across_worlds() {
+    let backend = MemFileBackend::default();
+    let cfg = BlockLogConfig::default();
+    let mut store = BlockLogStore::open(&backend, cfg.clone());
+    let wa = store.dict.intern_world("minecraft:overworld", "world");
+    let wb = store.dict.intern_world("minecraft:the_nether", "world_nether");
+    let alice = store.dict.intern_cause("Alice");
+    let stone = store.dict.intern_symbol("minecraft:stone");
+    // Interleaved times: A even offsets, B odd offsets.
+    for i in 0..100 {
+        store.record(wa, 1_700_000_000 + 2 * i as i64, alice, i as i32, 64, 0, ActionKind::BlockBreak, stone, AIR_SYMBOL_ID, 0, String::new());
+        store.record(wb, 1_700_000_001 + 2 * i as i64, alice, i as i32, 64, 0, ActionKind::BlockBreak, stone, AIR_SYMBOL_ID, 0, String::new());
+    }
+
+    let mut q = global_query(&store, &cfg, false);
+    q.limit = Some(10);
+    let job = store.query_sync(&backend, q);
+    assert_eq!(job.matches.len(), 10);
+    assert_eq!(job.total_matched, 200);
+    for (i, event) in job.matches.iter().enumerate() {
+        assert_eq!(event.world_id, if i % 2 == 0 { wb } else { wa });
+        assert_eq!(event.seq_id, 100 - i as u64 / 2);
+        assert_eq!(event.time_sec, 1_700_000_199 - i as i64);
+    }
+
+    let mut q = global_query(&store, &cfg, false);
+    q.limit = None;
+    let job = store.query_sync(&backend, q);
+    assert_eq!(job.matches.len(), 200);
+    assert!(job.matches.windows(2).all(|w| w[0].time_sec > w[1].time_sec));
+    assert_eq!(job.matches[0].world_id, wb);
+    assert_eq!(job.matches[1].world_id, wa);
+}
+
+#[test]
+fn scan_follows_hot_allocation_into_a_seal_after_first_page() {
+    let mut backend = MemFileBackend::default();
+    let cfg = BlockLogConfig::default();
+    let mut store = BlockLogStore::open(&backend, cfg.clone());
+    let wid = store.dict.intern_world("minecraft:overworld", "world");
+    let actor = store.dict.intern_cause("Alice");
+    let stone = store.dict.intern_symbol("minecraft:stone");
+    record_span(&mut store, wid, actor, stone, 1_700_000_000, 0, 9000);
+    store.flush_wal(&mut backend).unwrap();
+    let mut job = store.start_scan(global_query(&store, &cfg, true));
+    assert!(!store.step_scan(&backend, &mut job, 1));
+    assert_eq!(job.total_matched, 4096);
+    store.request_seal(wid);
+    store.maybe_seal_one(&mut backend).unwrap().unwrap();
+    record_span(&mut store, wid, actor, stone, 1_700_009_000, 9000, 9200);
+    while !store.step_scan(&backend, &mut job, 1) {}
+    assert_eq!(job.total_matched, 9000);
+    assert_eq!(store.query_sync(&backend, global_query(&store, &cfg, true)).total_matched, 18200);
+}
+
+#[test]
+fn scan_mid_seal_advance_and_completion_count_exactly_once() {
+    let cfg = BlockLogConfig::default();
+
+    // (a) Session seals one more chunk between scan steps (session still
+    // active): the frozen remainder range plus the snapshot segment
+    // list cover every event exactly once.
+    let mut backend = MemFileBackend::default();
+    let mut store = BlockLogStore::open(&backend, cfg.clone());
+    let wid = store.dict.intern_world("minecraft:overworld", "world");
+    let alice = store.dict.intern_cause("Alice");
+    let stone = store.dict.intern_symbol("minecraft:stone");
+    record_span(&mut store, wid, alice, stone, 1_700_000_000, 0, 9000);
+    store.flush_wal(&mut backend).unwrap();
+    store.request_seal(wid);
+    store.maybe_seal_one(&mut backend).unwrap().unwrap(); // chunk 1: seq 1..2048
+
+    let mut job = store.start_scan(global_query(&store, &cfg, true));
+    assert!(!store.step_scan(&backend, &mut job, 2));
+    assert_eq!(job.total_matched, 4096, "one bounded session chunk per step");
+    store.maybe_seal_one(&mut backend).unwrap().unwrap(); // chunk 2 seals mid-scan
+    record_span(&mut store, wid, alice, stone, 1_700_009_000, 9000, 25);
+    while !store.step_scan(&backend, &mut job, 2) {}
+    assert_eq!(job.total_matched, 9000);
+    assert_eq!(job.scanned_segments, 1, "only the snapshot segment is scanned");
+    let fresh = store.query_sync(&backend, global_query(&store, &cfg, true));
+    assert_eq!(fresh.total_matched, 9025);
+
+    // (b) Session seals to completion between scan steps: the fallback
+    // enqueue re-presents the unscanned tail from the new segments and
+    // the examined-range filter drops the already-scanned part.
+    let mut backend = MemFileBackend::default();
+    let mut store = BlockLogStore::open(&backend, cfg.clone());
+    let wid = store.dict.intern_world("minecraft:overworld", "world");
+    let alice = store.dict.intern_cause("Alice");
+    let stone = store.dict.intern_symbol("minecraft:stone");
+    record_span(&mut store, wid, alice, stone, 1_700_000_000, 0, 9000);
+    store.flush_wal(&mut backend).unwrap();
+    store.request_seal(wid);
+    store.maybe_seal_one(&mut backend).unwrap().unwrap();
+
+    let mut job = store.start_scan(global_query(&store, &cfg, true));
+    assert!(!store.step_scan(&backend, &mut job, 2));
+    assert_eq!(job.total_matched, 4096);
+    for _ in 0..8 {
+        match store.maybe_seal_one(&mut backend).unwrap() {
+            Some(_) => {}
+            None => break,
+        }
+    }
+    assert!(!store.has_seal_session());
+    record_span(&mut store, wid, alice, stone, 1_700_009_000, 9000, 25);
+    while !store.step_scan(&backend, &mut job, 2) {}
+    assert_eq!(job.total_matched, 9000);
+    assert_eq!(job.scanned_segments, 5, "snapshot chunk + 4 fallback chunks");
+}
+
+/// Bounded-heap top-k: the retained set must be the exact global top-k
+/// by `(time_sec, seq_id, world_id)` even when winners arrive late —
+/// from the last-scanned hot world and from sealed segments scanned
+/// after every hot buffer — and under heavy timestamp ties. A second
+/// phase drives 15k replacements into a 5k heap (every arrival after
+/// the fill wins), which is where an O(limit) worst-rescan per
+/// replacement degenerates.
+#[test]
+fn scan_limit_heap_exact_topk_late_multiworld_winners() {
+    let mut backend = MemFileBackend::default();
+    let cfg = BlockLogConfig::default();
+    let mut store = BlockLogStore::open(&backend, cfg.clone());
+    let wa = store.dict.intern_world("minecraft:overworld", "world");
+    let wb = store.dict.intern_world("minecraft:the_nether", "world_nether");
+    let wc = store.dict.intern_world("minecraft:the_end", "world_the_end");
+    assert!(wa < wb && wb < wc, "hot worlds scan in ascending world id");
+    let alice = store.dict.intern_cause("Alice");
+    let stone = store.dict.intern_symbol("minecraft:stone");
+    let base_t = 1_700_000_000i64;
+
+    // Oracle of every recorded (time, seq, world); bulk times collide
+    // into 97 buckets so the seq/world tie-breaks decide most slots.
+    let mut oracle: Vec<(i64, u64, u16)> = Vec::new();
+    let mut lcg: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut gen_time = || {
+        lcg = lcg
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        base_t + ((lcg >> 33) % 97) as i64
+    };
+    for _ in 0..600 {
+        let t = gen_time();
+        let seq = store.record(wa, t, alice, 0, 64, 0, ActionKind::BlockBreak, stone, AIR_SYMBOL_ID, 0, String::new());
+        oracle.push((t, seq, wa));
+    }
+    store.seal_world(&mut backend, wa).unwrap().unwrap();
+    // Sealed-segment specials with strictly newest times: they are
+    // only visited in the segment stage, after all hot winners.
+    for j in 0..3 {
+        let t = base_t + 10_000 + j;
+        let seq = store.record(wa, t, alice, 1, 64, 0, ActionKind::BlockBreak, stone, AIR_SYMBOL_ID, 0, String::new());
+        oracle.push((t, seq, wa));
+    }
+    store.seal_world(&mut backend, wa).unwrap().unwrap();
+    for _ in 0..800 {
+        let t = gen_time();
+        let seq = store.record(wb, t, alice, 2, 64, 0, ActionKind::BlockBreak, stone, AIR_SYMBOL_ID, 0, String::new());
+        oracle.push((t, seq, wb));
+        let t = gen_time();
+        let seq = store.record(wc, t, alice, 3, 64, 0, ActionKind::BlockBreak, stone, AIR_SYMBOL_ID, 0, String::new());
+        oracle.push((t, seq, wc));
+    }
+
+    let mut q = global_query(&store, &cfg, false);
+    q.limit = Some(37);
+    let job = store.query_sync(&backend, q);
+    assert_eq!(job.total_matched, 2203);
+    assert!(job.truncated);
+    assert_eq!(job.matches.len(), 37);
+    oracle.sort_by(|a, b| b.cmp(a));
+    let expected: Vec<(i64, u64, u16)> = oracle.iter().take(37).copied().collect();
+    let actual: Vec<(i64, u64, u16)> = job
+        .matches
+        .iter()
+        .map(|m| (m.time_sec, m.seq_id, m.world_id))
+        .collect();
+    assert_eq!(
+        actual, expected,
+        "heap top-k must equal the oracle top-37 exactly"
+    );
+    // The three sealed specials (seqs 601..603) guaranteedly lead.
+    assert_eq!(
+        actual[..3].iter().map(|&(_, s, _)| s).collect::<Vec<_>>(),
+        vec![603, 602, 601]
+    );
+    assert!(actual[..3].iter().all(|&(_, _, w)| w == wa));
+
+    // `#count` still counts everything and materializes nothing.
+    let count_job = store.query_sync(&backend, global_query(&store, &cfg, true));
+    assert_eq!(count_job.total_matched, 2203);
+    assert!(count_job.matches.is_empty());
+    assert!(!count_job.truncated);
+
+    // Descending timestamps in insertion order mean every post-fill
+    // candidate wins when scanning from the tail.
+    {
+        let backend = MemFileBackend::default();
+        let mut store = BlockLogStore::open(&backend, cfg.clone());
+        let wid = store.dict.intern_world("minecraft:overworld", "world");
+        let alice = store.dict.intern_cause("Alice");
+        let stone = store.dict.intern_symbol("minecraft:stone");
+        for i in 0..20_000 {
+            store.record(wid, base_t + 20_000 - i, alice, 0, 64, 0,
+                ActionKind::BlockBreak, stone, AIR_SYMBOL_ID, 0, String::new());
+        }
+        let mut q = global_query(&store, &cfg, false);
+        q.limit = Some(5_000);
+        let job = store.query_sync(&backend, q);
+        assert_eq!(job.total_matched, 20_000);
+        assert!(job.truncated);
+        assert_eq!(job.matches.len(), 5_000);
+        assert_eq!(job.matches[0].seq_id, 1);
+        assert_eq!(job.matches[4_999].seq_id, 5_000);
+        assert!(job.matches.windows(2).all(|w| w[0].time_sec > w[1].time_sec));
+    }
+}
+
+/// Equal-base WAL after a rewrite: the active generation file starts
+/// exactly at `next_seq_id`. Starting a seal session there must rotate
+/// to a FRESH generation (never append post-session events into the
+/// session's file, never leave the session file unprotected), and a
+/// later rewrite must preserve both that file and a pre-existing
+/// `pending_wal_removals` entry byte-for-byte until a manifest commit.
+#[test]
+fn equal_base_seal_session_rotates_fresh_generation_and_protects_old_and_pending_wals() {
+    let mut backend = MemFileBackend::default();
+    let cfg = BlockLogConfig {
+        segment_target_events: 100_000,
+        ..Default::default()
+    };
+    let mut store = BlockLogStore::open(&backend, cfg.clone());
+    let wid = store.dict.intern_world("minecraft:overworld", "world");
+    let eve = store.dict.intern_cause("Eve");
+    let stone = store.dict.intern_symbol("minecraft:stone");
+    let base_t = 1_700_000_000i64;
+
+    // Session 1 on the legacy WAL completes into two segments; its
+    // pre-rotation WAL stays in pending_wal_removals because no
+    // manifest step is ever driven in this setup.
+    record_burst(&mut store, wid, eve, stone, base_t, 4096);
+    store.flush_wal(&mut backend).unwrap();
+    let pending_path = wal_path(wid);
+    let pending_bytes = backend.read_file(&pending_path).unwrap();
+    store.request_seal(wid);
+    store.maybe_seal_one(&mut backend).unwrap().unwrap();
+    store.maybe_seal_one(&mut backend).unwrap().unwrap();
+    assert!(!store.has_seal_session());
+    assert_eq!(backend.read_file(&pending_path).unwrap(), pending_bytes);
+
+    // Append-only flush of the next 5,000 hot events (stop before any
+    // manifest step can commit and drain the pending removal).
+    record_burst(&mut store, wid, eve, stone, base_t + 4096, 5000);
+    let mut appended = 0usize;
+    for _ in 0..100 {
+        match store.step_durability(&mut backend).unwrap() {
+            MaintenanceStep::WalAppended { events, .. } => {
+                appended += events;
+                if appended == 5000 {
+                    break;
+                }
+            }
+            MaintenanceStep::ManifestEncodeProgress { .. } => {
+                panic!("manifest must not commit while appends are pending")
+            }
+            MaintenanceStep::Idle => panic!("idle before appends flushed"),
+            _ => {}
+        }
+    }
+    assert_eq!(appended, 5000);
+
+    // Poison the next append, then drive the WAL rewrite to completion:
+    // the scratch candidate is wal_<next_seq_id> (9107), so the active
+    // generation afterwards starts exactly at the first unassigned seq.
+    record_burst(&mut store, wid, eve, stone, base_t + 9096, 10);
+    {
+        let mut failing = FailOnceAppendBackend {
+            inner: &mut backend,
+            fail_next_append: true,
+        };
+        let mut saw_err = false;
+        for _ in 0..16 {
+            match store.step_durability(&mut failing) {
+                Err(_) => {
+                    saw_err = true;
+                    break;
+                }
+                Ok(MaintenanceStep::Idle) => break,
+                Ok(_) => {}
+            }
+        }
+        assert!(saw_err, "failed append should poison the WAL into a rewrite");
+    }
+    for _ in 0..100 {
+        match store.step_durability(&mut backend).unwrap() {
+            MaintenanceStep::WalRewriteProgress { done: true, .. } => break,
+            MaintenanceStep::ManifestEncodeProgress { .. } => {
+                panic!("manifest must not commit before the rewrite completes")
+            }
+            MaintenanceStep::Idle => panic!("idle before rewrite completed"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        backend.read_file(&pending_path).unwrap(),
+        pending_bytes,
+        "pre-existing pending WAL must survive the rewrite"
+    );
+    let old_path = format!("w/{wid}/wal_9107.bcp");
+    let old_bytes = backend
+        .read_file(&old_path)
+        .expect("equal-base active WAL wal_9107.bcp must exist");
+    assert_eq!(wal_files(&backend, wid).len(), 2, "pending + equal-base generations");
+
+    // Start session 2 in the equal-base state and seal one chunk.
+    store.request_seal(wid);
+    let meta = store.maybe_seal_one(&mut backend).unwrap().expect("session 2 first chunk");
+    assert_eq!(meta.event_count as usize, MAINTENANCE_SEAL_CHUNK_EVENTS);
+    assert!(store.has_seal_session(), "session 2 must stay active");
+
+    // Post-session appends must land in a fresh generation file, leaving
+    // the session's old WAL byte-identical.
+    record_burst(&mut store, wid, eve, stone, base_t + 9106, 10);
+    let mut saw_append = false;
+    for _ in 0..16 {
+        match store.step_durability(&mut backend).unwrap() {
+            MaintenanceStep::WalAppended { events, .. } => {
+                assert_eq!(events, 10);
+                saw_append = true;
+                break;
+            }
+            MaintenanceStep::ManifestEncodeProgress { .. } => {
+                panic!("manifest must not commit before post-session append")
+            }
+            MaintenanceStep::Idle => break,
+            _ => {}
+        }
+    }
+    assert!(saw_append);
+    assert_eq!(
+        backend.read_file(&old_path).unwrap(),
+        old_bytes,
+        "post-session appends must not grow the equal-base session WAL"
+    );
+    assert_eq!(
+        wal_files(&backend, wid).len(),
+        3,
+        "pending + old + fresh generations: {:?}",
+        wal_files(&backend, wid)
+    );
+    assert_eq!(backend.read_file(&pending_path).unwrap(), pending_bytes);
+
+    // Poison + rewrite the post-session hot buffer. The rewrite's
+    // completion cleanup must preserve BOTH protected files: the
+    // equal-base session WAL and the pre-existing pending WAL.
+    record_burst(&mut store, wid, eve, stone, base_t + 9116, 5);
+    {
+        let mut failing = FailOnceAppendBackend {
+            inner: &mut backend,
+            fail_next_append: true,
+        };
+        let mut saw_err = false;
+        for _ in 0..16 {
+            match store.step_durability(&mut failing) {
+                Err(_) => {
+                    saw_err = true;
+                    break;
+                }
+                Ok(MaintenanceStep::Idle) => break,
+                Ok(_) => {}
+            }
+        }
+        assert!(saw_err);
+    }
+    for _ in 0..100 {
+        match store.step_durability(&mut backend).unwrap() {
+            MaintenanceStep::WalRewriteProgress { done: true, .. } => break,
+            MaintenanceStep::ManifestEncodeProgress { .. } => {
+                panic!("manifest must not commit before the rewrite completes")
+            }
+            MaintenanceStep::Idle => panic!("idle before rewrite completed"),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        backend.read_file(&old_path).unwrap(),
+        old_bytes,
+        "rewrite must not unlink the equal-base WAL backing the active session"
+    );
+    assert_eq!(
+        backend.read_file(&pending_path).unwrap(),
+        pending_bytes,
+        "rewrite must not unlink the pre-existing pending WAL"
+    );
+    assert_eq!(
+        wal_files(&backend, wid).len(),
+        3,
+        "pending + old + rewritten generations: {:?}",
+        wal_files(&backend, wid)
+    );
+
+    // Crash before any post-session-1 manifest commit: every event must
+    // replay exactly once from the preserved WAL generations.
+    drop(store);
+    let mut recovered = BlockLogStore::open(&backend, cfg.clone());
+    assert_eq!(recovered.stats().total_events, 9121);
+    drive_idle(&mut recovered, &mut backend);
+    let reopened = BlockLogStore::open(&backend, cfg);
+    assert_eq!(reopened.stats().total_events, 9121);
+}
