@@ -44,6 +44,9 @@ pub struct GlobalDict {
     symbol_by_str: HashMap<String, u32>,
 
     dirty: bool,
+    /// Bumped on every mutation (intern or rename). Incremental encoders
+    /// snapshot this to decide whether a finished snapshot is still current.
+    mutation_epoch: u64,
 }
 
 impl Default for GlobalDict {
@@ -64,6 +67,7 @@ impl GlobalDict {
             symbols: Vec::new(),
             symbol_by_str: HashMap::new(),
             dirty: false,
+            mutation_epoch: 0,
         };
         // Reserve symbol ID 0 for minecraft:air so air always encodes as 0x00.
         dict.symbols.push(AIR_SYMBOL_NAME.to_string());
@@ -78,6 +82,15 @@ impl GlobalDict {
 
     pub fn clear_dirty(&mut self) {
         self.dirty = false;
+    }
+
+    pub fn mutation_epoch(&self) -> u64 {
+        self.mutation_epoch
+    }
+
+    fn touch(&mut self) {
+        self.dirty = true;
+        self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
     }
 
     pub fn world_count(&self) -> usize {
@@ -115,6 +128,7 @@ impl GlobalDict {
                 entry.name = name.to_string();
                 self.world_by_name.insert(name.to_ascii_lowercase(), id);
                 self.dirty = true;
+                self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
             }
             return id;
         }
@@ -132,7 +146,7 @@ impl GlobalDict {
         self.world_by_key.insert(key_lc, id);
         self.world_by_name
             .insert(resolved_name.to_ascii_lowercase(), id);
-        self.dirty = true;
+        self.touch();
         id
     }
 
@@ -166,6 +180,7 @@ impl GlobalDict {
                 entry.name = name.to_string();
                 self.actor_by_name.insert(name.to_ascii_lowercase(), id);
                 self.dirty = true;
+                self.mutation_epoch = self.mutation_epoch.wrapping_add(1);
             }
             return id;
         }
@@ -178,7 +193,7 @@ impl GlobalDict {
         });
         self.actor_by_uuid.insert(bytes, id);
         self.actor_by_name.insert(name.to_ascii_lowercase(), id);
-        self.dirty = true;
+        self.touch();
         id
     }
 
@@ -201,7 +216,7 @@ impl GlobalDict {
             past_names: Vec::new(),
         });
         self.actor_by_name.insert(key, id);
-        self.dirty = true;
+        self.touch();
         id
     }
 
@@ -249,7 +264,7 @@ impl GlobalDict {
         let id = self.symbols.len() as u32;
         self.symbols.push(sym.to_string());
         self.symbol_by_str.insert(sym.to_string(), id);
-        self.dirty = true;
+        self.touch();
         id
     }
 
@@ -300,41 +315,103 @@ impl GlobalDict {
     }
 
     pub fn encode(&self) -> Vec<u8> {
-        let mut buf = Vec::with_capacity(4096);
-        buf.extend_from_slice(DICT_MAGIC);
-        buf.push(DICT_VERSION);
+        let mut job = self.encode_start();
+        while !self.advance_encode(&mut job, usize::MAX) {}
+        job.into_bytes()
+    }
 
-        write_u32(&mut buf, self.worlds.len() as u32);
-        for w in &self.worlds {
-            write_str(&mut buf, &w.key);
-            write_str(&mut buf, &w.name);
+    /// Start an incremental `dict.bin` encode job over a snapshot of the
+    /// current entry counts and mutation epoch. See [`DictEncodeJob`].
+    pub fn encode_start(&self) -> DictEncodeJob {
+        let mut job = DictEncodeJob {
+            buf: Vec::with_capacity(4096),
+            hasher: crc32fast::Hasher::new(),
+            stage: 0,
+            idx: 0,
+            snapshot_worlds: self.worlds.len(),
+            snapshot_actors: self.actors.len(),
+            snapshot_symbols: self.symbols.len(),
+            epoch: self.mutation_epoch,
+            done: false,
+        };
+        job.push(DICT_MAGIC);
+        job.push(&[DICT_VERSION]);
+        let n = job.snapshot_worlds as u32;
+        job.push(&n.to_le_bytes());
+        job
+    }
+
+    /// Advance an encode job by roughly `budget_bytes` of output (at least
+    /// one entry per call). Returns `true` once the CRC trailer is appended.
+    /// Entries interned after the snapshot are not encoded by this job.
+    pub fn advance_encode(&self, job: &mut DictEncodeJob, budget_bytes: usize) -> bool {
+        if job.done {
+            return true;
         }
-
-        write_u32(&mut buf, self.actors.len() as u32);
-        for a in &self.actors {
-            write_str(&mut buf, &a.name);
-            match a.uuid {
-                Some(u) => {
-                    buf.push(1);
-                    buf.extend_from_slice(&u);
+        let start_len = job.buf.len();
+        loop {
+            match job.stage {
+                0 => {
+                    if job.idx >= job.snapshot_worlds {
+                        job.stage = 1;
+                        job.idx = 0;
+                        let n = job.snapshot_actors as u32;
+                        job.push(&n.to_le_bytes());
+                        continue;
+                    }
+                    let w = &self.worlds[job.idx];
+                    job.idx += 1;
+                    push_str_hashed(job, &w.key);
+                    push_str_hashed(job, &w.name);
                 }
-                None => buf.push(0),
+                1 => {
+                    if job.idx >= job.snapshot_actors {
+                        job.stage = 2;
+                        job.idx = 0;
+                        let n = job.snapshot_symbols as u32;
+                        job.push(&n.to_le_bytes());
+                        continue;
+                    }
+                    let a = &self.actors[job.idx];
+                    job.idx += 1;
+                    push_str_hashed(job, &a.name);
+                    match a.uuid {
+                        Some(u) => {
+                            job.push(&[1]);
+                            job.push(&u);
+                        }
+                        None => job.push(&[0]),
+                    }
+                    let n = a.past_names.len() as u32;
+                    job.push(&n.to_le_bytes());
+                    for (ts, old) in &a.past_names {
+                        // Length-prefixed entry: 8-byte ts + len-prefixed name.
+                        let mut hdr = [0u8; 8];
+                        hdr.copy_from_slice(&ts.to_le_bytes());
+                        job.push(&hdr);
+                        push_str_hashed(job, old);
+                    }
+                }
+                2 => {
+                    if job.idx >= job.snapshot_symbols {
+                        job.stage = 3;
+                        continue;
+                    }
+                    let s = &self.symbols[job.idx];
+                    job.idx += 1;
+                    push_str_hashed(job, s);
+                }
+                _ => {
+                    let crc = std::mem::take(&mut job.hasher).finalize();
+                    job.buf.extend_from_slice(&crc.to_le_bytes());
+                    job.done = true;
+                    return true;
+                }
             }
-            write_u32(&mut buf, a.past_names.len() as u32);
-            for (ts, old) in &a.past_names {
-                buf.extend_from_slice(&ts.to_le_bytes());
-                write_str(&mut buf, old);
+            if job.buf.len().saturating_sub(start_len) >= budget_bytes {
+                return job.done;
             }
         }
-
-        write_u32(&mut buf, self.symbols.len() as u32);
-        for s in &self.symbols {
-            write_str(&mut buf, s);
-        }
-
-        let crc = crc32fast::hash(&buf);
-        buf.extend_from_slice(&crc.to_le_bytes());
-        buf
     }
 
     pub fn decode(data: &[u8]) -> Result<Self, String> {
@@ -368,6 +445,7 @@ impl GlobalDict {
             symbols: Vec::new(),
             symbol_by_str: HashMap::new(),
             dirty: false,
+            mutation_epoch: 0,
         };
 
         let n_worlds = read_u32(body, &mut c)? as usize;
@@ -459,14 +537,43 @@ fn default_world_name(key: &str) -> String {
     }
 }
 
-fn write_u32(buf: &mut Vec<u8>, v: u32) {
-    buf.extend_from_slice(&v.to_le_bytes());
+/// Incremental `dict.bin` encoder state. See [`GlobalDict::advance_encode`].
+/// Byte-identical to the historical whole-buffer `encode()` output.
+pub struct DictEncodeJob {
+    buf: Vec<u8>,
+    hasher: crc32fast::Hasher,
+    stage: u8,
+    idx: usize,
+    snapshot_worlds: usize,
+    snapshot_actors: usize,
+    snapshot_symbols: usize,
+    epoch: u64,
+    done: bool,
 }
 
-fn write_str(buf: &mut Vec<u8>, s: &str) {
-    let bytes = s.as_bytes();
-    buf.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
-    buf.extend_from_slice(bytes);
+impl DictEncodeJob {
+    fn push(&mut self, bytes: &[u8]) {
+        self.hasher.update(bytes);
+        self.buf.extend_from_slice(bytes);
+    }
+
+    pub fn buf_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
+fn push_str_hashed(job: &mut DictEncodeJob, s: &str) {
+    let n = s.len() as u32;
+    job.push(&n.to_le_bytes());
+    job.push(s.as_bytes());
 }
 
 fn read_u32(data: &[u8], c: &mut usize) -> Result<u32, String> {

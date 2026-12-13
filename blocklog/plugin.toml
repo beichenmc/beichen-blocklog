@@ -7,6 +7,7 @@ command-permission-op = 2
 
 [limits]
 memory_mib = 64
+defer_periodic_after_ms = 15
 
 [command-permissions]
 "co" = [

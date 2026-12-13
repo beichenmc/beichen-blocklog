@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+### Reliability & Storage
+- Chunk all background maintenance (WAL appends/rewrites, segment sealing, `dict.bin`/`manifest.bin` encoding, rollback ledgers) into bounded units driven under a per-callback wall budget, so a full 65,536-event segment or a loaded-history manifest can no longer trap housekeeping, `/co compact`, or shutdown callbacks at the 25 ms guest CPU budget. Sealing runs as sessions of ordinary `BCP1` segment chunks over successive ticks with WAL generation rotation; on-disk formats (`BCP1`, WAL frames, `dict.bin`, `manifest.bin`) are unchanged and fully readable by older builds, and a crash mid-session replays from WAL with no loss or duplicates.
+- Re-encode torn/stale WALs into a scratch generation file instead of rewriting the live WAL in place: the old generation stays byte-intact until the replacement is complete (a failed chunk restarts the scratch file, and a failed append poisons the WAL into the same rewrite path), so a crash or write error mid-rewrite replays from the intact generation with no loss or duplicates.
+- Run `/co purge` as a bounded background job like compaction: segment drops, boundary repacks (survivors encoded in chunks to new segment files, swapped in only when complete, old file unlinked after the manifest persists), hot-buffer trims and ledger pruning each advance one small unit per housekeeping step instead of inside the issuing callback. Small purges still finish and report inline; large ones reply that the purge is scheduled and log the summary on completion.
+
+### Query & Command Parity
+- Tab completion now offers subcommand aliases (`l`, `rb`, `rs`, `i`, `tp`, `h`, `version`) alongside canonical names, gates deeper `key:` suggestions by the subcommand's own permission (including aliases), offers `/co near` radius values, and keeps static parameter keys available even before the store runtime is reachable.
+- Fix permission precedence on every `/co` subcommand and completion path: an explicit deny such as `coreprotect.lookup=false` now hides and refuses `lookup`/`l`/`near` even when `*` or `coreprotect.*` is granted (likewise for an op sender), while sibling subcommands, wildcard grants, and op access via the `op` permission defaults are unchanged.
+
 ## v0.1.3 - 2026-12-10
 
 ### Reliability & Storage

@@ -133,6 +133,33 @@ pub fn wal_path(world_id: u16) -> String {
     format!("w/{world_id}/wal.bcp")
 }
 
+/// Path of the active WAL file for a world. `base_seq == 0` is the legacy
+/// `wal.bcp`; after a seal-session rotation the active file is
+/// `wal_<base_seq>.bcp`, where `base_seq` is the first event sequence ID the
+/// file may contain. Keeping the pre-rotation file intact until its events
+/// are sealed *and* manifest-persisted is what lets a crash mid-session
+/// replay every event exactly once (deduplicated by `seq_id` on open).
+pub fn wal_path_for_base(world_id: u16, base_seq: u64) -> String {
+    if base_seq == 0 {
+        wal_path(world_id)
+    } else {
+        format!("w/{world_id}/wal_{base_seq}.bcp")
+    }
+}
+
+/// Parse a WAL file basename (`wal.bcp` or `wal_<seq>.bcp`) into its base
+/// sequence ID. Returns `None` for any other file name.
+pub fn parse_wal_file_name(name: &str) -> Option<u64> {
+    if name == "wal.bcp" {
+        return Some(0);
+    }
+    let digits = name.strip_prefix("wal_")?.strip_suffix(".bcp")?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u64>().ok().filter(|&n| n > 0)
+}
+
 pub fn rb_path(world_id: u16) -> String {
     format!("w/{world_id}/rb.bin")
 }
@@ -644,28 +671,127 @@ pub struct Manifest {
     pub segments: Vec<SegmentMeta>,
 }
 
+/// Incremental `manifest.bin` encoder.
+///
+/// Encoding a loaded manifest (thousands of segments, each carrying Bloom
+/// filters) in one guest callback could by itself exceed a 25 ms CPU budget,
+/// so the store advances this job a bounded number of bytes per maintenance
+/// step. The byte stream (and therefore the on-disk format) is identical to
+/// [`Manifest::encode`]; the CRC is maintained incrementally with
+/// `crc32fast::Hasher` so finalizing a job is O(1) instead of a second full
+/// pass over every segment. The job snapshots the segment *count* and the
+/// per-world next-id lists at start: segments appended afterwards are not
+/// encoded by this job and keep the manifest dirty for the next one.
+pub struct ManifestEncodeJob {
+    buf: Vec<u8>,
+    hasher: crc32fast::Hasher,
+    seg_idx: usize,
+    snapshot_segments: usize,
+    snapshot_next_seg_seq: Vec<(u16, u32)>,
+    snapshot_next_event_id: Vec<(u16, u64)>,
+    done: bool,
+}
+
+impl ManifestEncodeJob {
+    pub fn start(
+        next_seg_seq: Vec<(u16, u32)>,
+        next_event_id: Vec<(u16, u64)>,
+        segment_count: usize,
+    ) -> Self {
+        let mut job = Self {
+            // Cap the upfront reserve: with a huge loaded history, a
+            // `segments * 512` reservation would itself spike allocation.
+            buf: Vec::with_capacity(4096),
+            hasher: crc32fast::Hasher::new(),
+            seg_idx: 0,
+            snapshot_segments: segment_count,
+            snapshot_next_seg_seq: next_seg_seq,
+            snapshot_next_event_id: next_event_id,
+            done: false,
+        };
+        job.push(MANIFEST_MAGIC);
+        job.push(&[MANIFEST_VERSION]);
+        let n = job.snapshot_next_seg_seq.len() as u32;
+        job.push(&n.to_le_bytes());
+        for i in 0..job.snapshot_next_seg_seq.len() {
+            let (wid, seq) = job.snapshot_next_seg_seq[i];
+            job.push(&wid.to_le_bytes());
+            job.push(&seq.to_le_bytes());
+        }
+        let n = job.snapshot_next_event_id.len() as u32;
+        job.push(&n.to_le_bytes());
+        for i in 0..job.snapshot_next_event_id.len() {
+            let (wid, eid) = job.snapshot_next_event_id[i];
+            job.push(&wid.to_le_bytes());
+            job.push(&eid.to_le_bytes());
+        }
+        let n = segment_count as u32;
+        job.push(&n.to_le_bytes());
+        job
+    }
+
+    fn push(&mut self, bytes: &[u8]) {
+        self.hasher.update(bytes);
+        self.buf.extend_from_slice(bytes);
+    }
+
+    /// Encode up to roughly `budget_bytes` more segment metadata. Always
+    /// encodes at least one segment (unless none remain) so callers make
+    /// progress. Returns `true` once the CRC trailer has been appended.
+    pub fn advance(&mut self, segments: &[SegmentMeta], budget_bytes: usize) -> bool {
+        if self.done {
+            return true;
+        }
+        let start_len = self.buf.len();
+        while self.seg_idx < self.snapshot_segments {
+            let before = self.buf.len();
+            if let Some(seg) = segments.get(self.seg_idx) {
+                seg.encode(&mut self.buf);
+                self.hasher.update(&self.buf[before..]);
+            }
+            self.seg_idx += 1;
+            if self.buf.len().saturating_sub(start_len) >= budget_bytes {
+                break;
+            }
+        }
+        if self.seg_idx >= self.snapshot_segments {
+            let crc = std::mem::take(&mut self.hasher).finalize();
+            self.buf.extend_from_slice(&crc.to_le_bytes());
+            self.done = true;
+        }
+        self.done
+    }
+
+    pub fn buf_len(&self) -> usize {
+        self.buf.len()
+    }
+
+    pub fn snapshot_segments(&self) -> usize {
+        self.snapshot_segments
+    }
+
+    pub fn snapshot_next_seg_seq(&self) -> &[(u16, u32)] {
+        &self.snapshot_next_seg_seq
+    }
+
+    pub fn snapshot_next_event_id(&self) -> &[(u16, u64)] {
+        &self.snapshot_next_event_id
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.buf
+    }
+}
+
 impl Manifest {
     pub fn encode(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(256 + self.segments.len() * 512);
-        out.extend_from_slice(MANIFEST_MAGIC);
-        out.push(MANIFEST_VERSION);
-        out.extend_from_slice(&(self.next_seg_seq.len() as u32).to_le_bytes());
-        for &(wid, seq) in &self.next_seg_seq {
-            out.extend_from_slice(&wid.to_le_bytes());
-            out.extend_from_slice(&seq.to_le_bytes());
-        }
-        out.extend_from_slice(&(self.next_event_id.len() as u32).to_le_bytes());
-        for &(wid, eid) in &self.next_event_id {
-            out.extend_from_slice(&wid.to_le_bytes());
-            out.extend_from_slice(&eid.to_le_bytes());
-        }
-        out.extend_from_slice(&(self.segments.len() as u32).to_le_bytes());
-        for seg in &self.segments {
-            seg.encode(&mut out);
-        }
-        let crc = crc32fast::hash(&out);
-        out.extend_from_slice(&crc.to_le_bytes());
-        out
+        let mut job = ManifestEncodeJob::start(
+            self.next_seg_seq.clone(),
+            self.next_event_id.clone(),
+            self.segments.len(),
+        );
+        while !job.advance(&self.segments, usize::MAX) {}
+        job.into_bytes()
     }
 
     pub fn decode(data: &[u8]) -> Result<Self, String> {

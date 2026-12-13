@@ -11,7 +11,10 @@
 //!   * `EventKind::InventoryChanged` is dynamically muted via `events::set_listening` whenever
 //!     0 players have a container open (0.000 ms/tick idle overhead).
 //!   * WAL appends flush every `wal-flush-seconds` (default 2s) onto the host's off-tick
-//!     `beichen_world::fswriter` queue; at most 1 full segment compacts per housekeeping tick.
+//!     `beichen_world::fswriter` queue; sealing, dict/manifest encoding and WAL rewrites
+//!     run as bounded chunks under a per-callback wall budget (see
+//!     `blocklog_core::store::MAINTENANCE_*`), so a full 65,536-event segment or a
+//!     loaded-history manifest can never trap a housekeeping/shutdown callback.
 //!   * Multi-segment historical scans and large rollbacks/restores run incrementally on a
 //!     dynamic 1-tick stepper (`segments-per-tick` / `blocks-per-tick`) that cancels itself
 //!     as soon as the queue drains.
@@ -40,12 +43,20 @@ use blocklog_core::model::{ActionKind, ResolvedEvent};
 use blocklog_core::query::{
     LookupQuery, QueryMode, QueryOrigin, SpatialFilter, parse_query,
 };
-use blocklog_core::store::{BlockLogStore, FileBackend, ScanJob};
+use blocklog_core::store::{BlockLogStore, FileBackend, MaintenanceStep, ScanJob};
 use parking_lot::Mutex;
 use uuid::Uuid;
 
 const CONFIG_FILE: &str = "config.yml";
 const COMMANDS: &[&str] = &["co", "core", "coreprotect"];
+/// Wall-clock budget for one housekeeping/on_disable/compact callback's
+/// maintenance loop. The guest CPU budget is 25 ms by default; stopping the
+/// loop at 12 ms of wall time (plus at most one bounded chunk overrun)
+/// keeps a loaded history (65,536-event seals, multi-MB manifest/dict
+/// encodes) from trapping the callback, instead of raising the CPU guard.
+const MAINTENANCE_WALL_BUDGET_MS: i64 = 12;
+/// Slightly larger allowance for the final `on_disable` flush loop.
+const SHUTDOWN_WALL_BUDGET_MS: i64 = 15;
 const MAX_CACHED_LOOKUPS: usize = 32;
 const MAX_CACHED_UNDOS: usize = 16;
 
@@ -265,10 +276,16 @@ fn has_perm(sender: &CommandSender, node: &str) -> bool {
     let Some(uid) = sender.player.as_deref() else {
         return false;
     };
-    if player::has_permission(uid, "coreprotect.*") || player::has_permission(uid, node) {
-        return true;
-    }
-    server::get_player_info(uid).is_some_and(|p| p.op)
+    // Ask the host resolver for the exact node only. Its verdict already
+    // applies LuckPerms precedence end to end: an explicit snapshot
+    // verdict for `node` (exact key first, then the closest wildcard,
+    // then `*`) wins over everything, so `coreprotect.lookup=false`
+    // refuses lookup even under `*` / `coreprotect.*` grants, and a
+    // denied `coreprotect.*` refuses every child. With no explicit
+    // verdict the manifest `op` defaults in plugin.toml still grant
+    // ops. Re-granting `coreprotect.*` or op status here by hand would
+    // override those explicit denies, so this guest never does.
+    player::has_permission(uid, node)
 }
 
 fn is_container_block(state: &str) -> bool {
@@ -546,10 +563,19 @@ impl Runtime {
         let mut scan = self.store.start_scan(query);
         let budget = self.store.config.segments_per_tick;
         let backend = WasmStorageBackend;
+        // Fast path only when one bounded step finishes the whole scan
+        // (candidate segments alone no longer guarantee that: the hot scan
+        // is chunked too). Anything unfinished queues on the stepper.
         if scan.candidate_segments <= budget {
             let _ = self.store.step_scan(&backend, &mut scan, budget.max(1));
-            self.finish_scan(owner, mode, header, show_coords, page_cmd_prefix, scan);
-        } else {
+            if scan.is_done() {
+                self.finish_scan(owner, mode, header, show_coords, page_cmd_prefix, scan);
+                self.refresh_seal_pause();
+                return;
+            }
+            // Fell through: hot buffers need more chunked steps.
+        }
+        {
             let target = owner.chat_target();
             send_mm(
                 &target,
@@ -566,6 +592,7 @@ impl Runtime {
                 page_cmd_prefix,
                 scan: Box::new(scan),
             });
+            self.refresh_seal_pause();
             self.ensure_stepper_active();
         }
     }
@@ -926,35 +953,91 @@ impl Runtime {
         if let Some((owner, mode, header, show_coords, page_cmd_prefix, scan)) = finished_scan {
             self.finish_scan(owner, mode, header, show_coords, page_cmd_prefix, scan);
         }
+        self.refresh_seal_pause();
         self.maybe_stop_stepper();
+    }
+
+    /// Pause chunk sealing while any scan job is active so the scan's
+    /// segment snapshot + chunked hot scan see each event exactly once.
+    fn refresh_seal_pause(&mut self) {
+        let any_scan = self
+            .active_jobs
+            .iter()
+            .any(|j| matches!(j, ActiveJob::Scan { .. }));
+        self.store.set_seal_paused(any_scan);
+    }
+
+    /// Drive bounded maintenance units until idle or the wall budget runs
+    /// out. Returns `(segments_sealed, sessions_completed, last_session)`
+    /// where `last_session` is `(world_id, segments, events)` of the most
+    /// recently completed seal session, for logging.
+    fn run_maintenance_bounded(
+        &mut self,
+        backend: &mut WasmStorageBackend,
+        allow_wal: bool,
+        budget_ms: i64,
+    ) -> (usize, usize, Option<(u16, usize, usize)>) {
+        let start_ms = clock::now_millis();
+        let mut sealed_chunks = 0usize;
+        let mut sessions_done = 0usize;
+        let mut last_session = None;
+        loop {
+            match self.store.step_maintenance(backend, allow_wal) {
+                Ok(MaintenanceStep::Idle) => break,
+                Ok(MaintenanceStep::SegmentSealed {
+                    world_id,
+                    session_done,
+                    session_segments,
+                    session_events,
+                    ..
+                }) => {
+                    sealed_chunks += 1;
+                    if session_done {
+                        sessions_done += 1;
+                        last_session = Some((world_id, session_segments, session_events));
+                    }
+                }
+                Ok(_) => {}
+                Err(e) => {
+                    log::log(log::Level::Warn, &format!("blocklog maintenance error: {e}"));
+                    break;
+                }
+            }
+            if clock::now_millis().saturating_sub(start_ms) >= budget_ms {
+                break;
+            }
+        }
+        (sealed_chunks, sessions_done, last_session)
     }
 
     fn tick_housekeeping(&mut self) {
         self.hk_seconds = self.hk_seconds.wrapping_add(1);
+        // WAL appends keep their configured cadence; dict/manifest encode
+        // chunks and seal chunks progress every tick. Each unit is bounded
+        // (see blocklog-core MAINTENANCE_*), and the loop itself stops at a
+        // wall budget well under the 25 ms guest CPU budget, so a loaded
+        // history can never trap this callback the way a whole-segment
+        // flush+compress in one call did.
+        let allow_wal = self
+            .hk_seconds
+            .is_multiple_of(self.store.config.wal_flush_seconds.max(1));
         let mut backend = WasmStorageBackend;
-        if self.hk_seconds.is_multiple_of(self.store.config.wal_flush_seconds)
-            && let Err(e) = self.store.flush_wal(&mut backend)
-        {
-            log::log(log::Level::Warn, &format!("blocklog WAL flush error: {e}"));
+        let (_, _, last_session) =
+            self.run_maintenance_bounded(&mut backend, allow_wal, MAINTENANCE_WALL_BUDGET_MS);
+        if let Some((wid, segments, events)) = last_session {
+            log::log(
+                log::Level::Info,
+                &format!("[blocklog] compacted world {wid}: sealed {segments} segment(s), {events} events"),
+            );
         }
-        // Seal at most 1 full segment per housekeeping tick so compaction never clusters.
-        match self.store.maybe_seal_one(&mut backend) {
-            Ok(Some(meta)) => {
-                log::log(
-                    log::Level::Info,
-                    &format!(
-                        "[blocklog] compacted segment {} ({} events -> {} bytes, {:.2} B/event)",
-                        meta.file_path(),
-                        meta.event_count,
-                        meta.file_bytes,
-                        f64::from(meta.file_bytes) / f64::from(meta.event_count.max(1))
-                    ),
-                );
-            }
-            Err(e) => {
-                log::log(log::Level::Warn, &format!("blocklog segment seal error: {e}"));
-            }
-            Ok(None) => {}
+        if let Some(rep) = self.store.take_purge_report() {
+            log::log(
+                log::Level::Info,
+                &format!(
+                    "[blocklog] purge finished: {} segment(s) dropped, {} repacked, {} events removed",
+                    rep.segments_dropped, rep.segments_repacked, rep.events_removed
+                ),
+            );
         }
     }
 }
@@ -1037,23 +1120,42 @@ fn handle_command(sender: CommandSender, args: Vec<String>) {
                 return;
             }
             let mut backend = WasmStorageBackend;
-            let world_ids: Vec<u16> = rt.store.dict.worlds().iter().map(|w| w.id).collect();
-            let mut sealed = 0usize;
-            for wid in world_ids {
-                if let Ok(Some(_)) = rt.store.seal_world(&mut backend, wid) {
-                    sealed += 1;
+            let stats_before = rt.store.stats();
+            // Always bounded: queued seal sessions seal in
+            // `MAINTENANCE_SEAL_CHUNK_EVENTS` chunks (WAL generations
+            // rotated, manifest persisted only after segments land) and
+            // dict/manifest encodes run as single maintenance units,
+            // all driven under the callback wall budget; housekeeping
+            // finishes whatever remains. The historical synchronous
+            // `seal_world` fast path looped whole dict/manifest encodes
+            // inside this callback — the loaded-history trap.
+            let mut queued = 0usize;
+            for ws in &stats_before.worlds {
+                if ws.hot_events > 0 {
+                    rt.store.request_seal(ws.world_id);
+                    queued += 1;
                 }
             }
-            let _ = rt.store.flush_wal(&mut backend);
+            let (chunks, sessions_done, _) =
+                rt.run_maintenance_bounded(&mut backend, true, MAINTENANCE_WALL_BUDGET_MS);
             let stats = rt.store.stats();
-            send_mm(
-                &target,
-                &format!(
-                    "{PREFIX}<white>Compacted {sealed} world buffer(s).</white> <gray>Disk: {} ({:.2} B/event).</gray>",
-                    blocklog_core::format::format_bytes(stats.total_disk_bytes),
-                    stats.bytes_per_event
-                ),
-            );
+            if rt.store.is_maintenance_idle() {
+                send_mm(
+                    &target,
+                    &format!(
+                        "{PREFIX}<white>Compacted {sessions_done} world buffer(s).</white> <gray>Disk: {} ({:.2} B/event).</gray>",
+                        blocklog_core::format::format_bytes(stats.total_disk_bytes),
+                        stats.bytes_per_event
+                    ),
+                );
+            } else {
+                send_mm(
+                    &target,
+                    &format!(
+                        "{PREFIX}<white>Compaction scheduled for {queued} world buffer(s):</white> <gray>{chunks} chunk(s) sealed now, the rest continues in the background (WAL remains durable).</gray>",
+                    ),
+                );
+            }
         }
         "lookup" | "l" => {
             if !has_perm(&sender, "coreprotect.lookup") {
@@ -1269,9 +1371,27 @@ fn handle_command(sender: CommandSender, args: Vec<String>) {
                 })
                 .unwrap_or_else(|| "cutoff".to_string());
             let mut backend = WasmStorageBackend;
-            match rt.store.purge(&mut backend, cutoff, wfilter, q.optimize) {
-                Ok(rep) => send_mm(&target, &format_purge(&rep, &escape_mm(&dur_label))),
-                Err(e) => send_mm(&target, &format!("{PREFIX}<red>Purge failed: {}</red>", escape_mm(&e))),
+            // Bounded like compact: the purge job drops/repacks segments
+            // and trims hot buffers one bounded unit per maintenance
+            // step, driven here only inside the wall budget while
+            // housekeeping finishes the rest. The synchronous core
+            // `purge` (whole-history scan + repack + flush in one call)
+            // is exactly the callback trap being avoided.
+            if !rt.store.request_purge(cutoff, wfilter, q.optimize) {
+                send_mm(
+                    &target,
+                    &format!("{PREFIX}<gray>A purge is already in progress; let it finish before starting another.</gray>"),
+                );
+                return;
+            }
+            rt.run_maintenance_bounded(&mut backend, true, MAINTENANCE_WALL_BUDGET_MS);
+            if let Some(rep) = rt.store.take_purge_report() {
+                send_mm(&target, &format_purge(&rep, &escape_mm(&dur_label)));
+            } else {
+                send_mm(
+                    &target,
+                    &format!("{PREFIX}<white>Purge scheduled.</white> <gray>Old history is being deleted in bounded background chunks; survivors stay queryable and the summary is logged when it finishes.</gray>"),
+                );
             }
         }
         "teleport" | "tp" => {
@@ -1455,19 +1575,54 @@ impl Guest for BlockLogPlugin {
             if let Some(id) = rt.stepper_task.take() {
                 scheduler::cancel_task(id);
             }
+            // Bounded shutdown: prioritize durability units (dict -> WAL ->
+            // rollbacks -> manifest) inside the wall budget so no RAM-buffered
+            // events or rollback flags are lost if budget runs out, then spend
+            // any remaining budget on sealing/purge chunks. Anything left over
+            // is still recoverable from WAL on next enable: pre-rotation WAL
+            // files are only unlinked after a clean manifest persists.
+            rt.store.set_seal_paused(false);
             let mut backend = WasmStorageBackend;
-            if let Err(e) = rt.store.flush_on_shutdown(&mut backend) {
-                log::log(
-                    log::Level::Warn,
-                    &format!("[blocklog] shutdown flush failed: {e}"),
-                );
-            } else {
-                let stats = rt.store.stats();
+            let start_ms = clock::now_millis();
+            let mut failed = false;
+            loop {
+                let step = match rt.store.step_durability(&mut backend) {
+                    Ok(MaintenanceStep::Idle) => rt.store.step_maintenance(&mut backend, true),
+                    other => other,
+                };
+                match step {
+                    Ok(MaintenanceStep::Idle) => break,
+                    Ok(_) => {}
+                    Err(e) => {
+                        log::log(
+                            log::Level::Warn,
+                            &format!("[blocklog] shutdown flush failed: {e}"),
+                        );
+                        failed = true;
+                        break;
+                    }
+                }
+                if clock::now_millis().saturating_sub(start_ms) >= SHUTDOWN_WALL_BUDGET_MS {
+                    break;
+                }
+            }
+            let stats = rt.store.stats();
+            if failed {
+                // Already logged above.
+            } else if rt.store.is_maintenance_idle() {
                 log::log(
                     log::Level::Info,
                     &format!(
                         "[blocklog] flushed cleanly ({} events, {} segments, {:.2} B/event)",
                         stats.total_events, stats.segment_count, stats.bytes_per_event
+                    ),
+                );
+            } else {
+                log::log(
+                    log::Level::Warn,
+                    &format!(
+                        "[blocklog] shutdown flush incomplete within budget ({} events, {} hot in RAM/WAL tail, {} segments); unflushed tail relies on WAL recovery on next enable",
+                        stats.total_events, stats.hot_events, stats.segment_count
                     ),
                 );
             }
@@ -2134,38 +2289,72 @@ impl Guest for BlockLogPlugin {
             return Vec::new();
         }
         if args.len() <= 1 {
-            let prefix = args.first().map(|s| s.to_ascii_lowercase()).unwrap_or_default();
-            let subs: &[(&str, bool)] = &[
-                ("inspect", has_perm(&sender, "coreprotect.inspect")),
-                ("lookup", has_perm(&sender, "coreprotect.lookup")),
-                ("rollback", has_perm(&sender, "coreprotect.rollback")),
-                ("restore", has_perm(&sender, "coreprotect.restore")),
-                (
-                    "undo",
-                    has_perm(&sender, "coreprotect.rollback")
-                        || has_perm(&sender, "coreprotect.restore"),
-                ),
-                ("near", has_perm(&sender, "coreprotect.lookup")),
-                ("purge", has_perm(&sender, "coreprotect.purge")),
-                ("status", has_perm(&sender, "coreprotect.status")),
-                ("compact", has_perm(&sender, "coreprotect.purge")),
-                ("reload", has_perm(&sender, "coreprotect.reload")),
-                ("teleport", has_perm(&sender, "coreprotect.teleport")),
-                ("help", has_perm(&sender, "coreprotect.help")),
-            ];
-            return subs
-                .iter()
-                .filter(|(s, allowed)| *allowed && s.starts_with(&prefix))
-                .map(|(s, _)| (*s).to_string())
-                .collect();
+            let prefix = args.first().cloned().unwrap_or_default();
+            // Resolve each distinct permission node once per keystroke
+            // (canonical names and aliases share a node), then let the
+            // tested core table filter by prefix + permission.
+            let allowed: std::collections::HashMap<&str, bool> = [
+                "coreprotect.inspect",
+                "coreprotect.lookup",
+                "coreprotect.rollback",
+                "coreprotect.restore",
+                "coreprotect.purge",
+                "coreprotect.status",
+                "coreprotect.reload",
+                "coreprotect.teleport",
+                "coreprotect.help",
+            ]
+            .iter()
+            .map(|&node| (node, has_perm(&sender, node)))
+            .collect();
+            return blocklog_core::complete::root_suggestions(&prefix, |node| {
+                if node == "coreprotect.undo" {
+                    allowed.get("coreprotect.rollback").copied().unwrap_or(false)
+                        || allowed.get("coreprotect.restore").copied().unwrap_or(false)
+                } else {
+                    allowed.get(node).copied().unwrap_or(false)
+                }
+            });
         }
         let sub = args[0].to_ascii_lowercase();
         let cur_raw = args.last().cloned().unwrap_or_default();
         let cur = cur_raw.to_ascii_lowercase();
 
+        // Gate every deeper completion by the subcommand's own permission,
+        // aliases included. (Previously lookup/rollback/purge parameters
+        // were suggested to senders lacking the subcommand permission.)
+        let Some(perm) = blocklog_core::complete::subcommand_permission(&sub) else {
+            return Vec::new();
+        };
+        let sub_allowed = if perm == "coreprotect.undo" {
+            has_perm(&sender, "coreprotect.rollback") || has_perm(&sender, "coreprotect.restore")
+        } else {
+            has_perm(&sender, perm)
+        };
+        if !sub_allowed {
+            return Vec::new();
+        }
+        if sub == "near" {
+            if args.len() == 2 {
+                return ["5", "10", "25", "50"]
+                    .into_iter()
+                    .filter(|r| r.starts_with(&cur))
+                    .map(|r| r.to_string())
+                    .collect();
+            }
+            return Vec::new();
+        }
+
         let guard = RUNTIME.lock();
         let Some(rt) = guard.as_ref() else {
-            return Vec::new();
+            // Static keys need no store access; offer them even while the
+            // runtime is not (yet) available.
+            return blocklog_core::complete::param_keys_for(&sub)
+                .unwrap_or(&[])
+                .iter()
+                .filter(|k| k.starts_with(&cur))
+                .map(|k| (*k).to_string())
+                .collect();
         };
 
         if matches!(sub.as_str(), "teleport" | "tp") {
@@ -2342,17 +2531,7 @@ impl Guest for BlockLogPlugin {
                 }
             }
 
-            let candidates: &[&str] = if sub == "purge" {
-                &["t:", "w:", "#optimize"]
-            } else if matches!(sub.as_str(), "rollback" | "rb" | "restore" | "rs") {
-                &[
-                    "u:", "t:", "r:", "a:", "i:", "e:", "w:", "#preview", "#silent", "#verbose",
-                ]
-            } else {
-                &[
-                    "u:", "t:", "r:", "a:", "i:", "e:", "w:", "p:", "#count", "#verbose",
-                ]
-            };
+            let candidates: &[&str] = blocklog_core::complete::param_keys_for(&sub).unwrap_or(&[]);
             for c in candidates {
                 if c.starts_with(&cur) {
                     out.push((*c).to_string());

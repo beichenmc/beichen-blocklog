@@ -8,6 +8,7 @@
 //! trait.
 
 pub mod bloom;
+pub mod complete;
 pub mod config;
 pub mod dict;
 pub mod format;
