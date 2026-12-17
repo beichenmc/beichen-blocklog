@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## v0.1.7 - 2026-12-17
+- Register inspector `PlayerInteract`, `BlockBreak`, and `BlockPlace` handlers with `ignore_cancelled = true` so `/co i` no longer double-fires on events already cancelled by builder/WorldEdit tools or protection plugins.
+
+## v0.1.6 - 2026-12-16
 
 ### Reliability & Storage
 - Chunk all background maintenance (WAL appends/rewrites, segment sealing, `dict.bin`/`manifest.bin` encoding, rollback ledgers) into bounded units driven under a per-callback wall budget, so a full 65,536-event segment or a loaded-history manifest can no longer trap housekeeping, `/co compact`, or shutdown callbacks at the 25 ms guest CPU budget. Sealing runs as sessions of ordinary `BCP1` segment chunks over successive ticks with WAL generation rotation; on-disk formats (`BCP1`, WAL frames, `dict.bin`, `manifest.bin`) are unchanged and fully readable by older builds, and a crash mid-session replays from WAL with no loss or duplicates.

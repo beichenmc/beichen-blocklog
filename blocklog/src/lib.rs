@@ -1521,9 +1521,9 @@ impl Guest for BlockLogPlugin {
         let store = BlockLogStore::open(&backend, cfg);
 
         let handlers = HandlerIds {
-            inspect_interact: events::register(EventKind::PlayerInteract, Priority::High, false),
-            inspect_break: events::register(EventKind::BlockBreak, Priority::High, false),
-            inspect_place: events::register(EventKind::BlockPlace, Priority::High, false),
+            inspect_interact: events::register(EventKind::PlayerInteract, Priority::High, true),
+            inspect_break: events::register(EventKind::BlockBreak, Priority::High, true),
+            inspect_place: events::register(EventKind::BlockPlace, Priority::High, true),
             log_break: events::register(EventKind::BlockBreak, Priority::Monitor, true),
             log_place: events::register(EventKind::BlockPlace, Priority::Monitor, true),
             log_explode: events::register(EventKind::Explode, Priority::Monitor, true),
