@@ -3029,3 +3029,230 @@ fn granular_lookup_permission_mask_enforcement() {
     apply_lookup_permission_mask(&mut q_all, ActionKind::ALL_MASK).unwrap();
     assert_eq!(q_all.action_mask, block_mask & !ActionKind::BlockInteract.bit() & !ActionKind::SignText.bit() | ActionKind::PlayerChat.bit());
 }
+
+#[test]
+fn lookup_row_click_to_teleport_and_pagination_render_valid_json_without_raw_markup() {
+    use blocklog_core::format::{format_event_row, format_help, format_page_with_cap, minimessage_to_json};
+    use blocklog_core::model::ResolvedEvent;
+
+    fn collect_visible_text(v: &serde_json::Value, out: &mut String) {
+        if let Some(t) = v.get("text").and_then(|t| t.as_str()) {
+            out.push_str(t);
+        }
+        if let Some(extra) = v.get("extra").and_then(|e| e.as_array()) {
+            for child in extra {
+                collect_visible_text(child, out);
+            }
+        }
+    }
+
+    let ev = ResolvedEvent {
+        world_id: 0,
+        world_key: "minecraft:overworld".to_string(),
+        world_name: "world".to_string(),
+        seq_id: 1,
+        time_sec: 1_700_000_000,
+        actor_id: 1,
+        actor_name: "CaptainChuuni".to_string(),
+        x: -565,
+        y: -24,
+        z: -198,
+        kind: ActionKind::BlockBreak,
+        old_symbol: "minecraft:deepslate_diamond_ore".to_string(),
+        new_symbol: "minecraft:air".to_string(),
+        amount: 0,
+        text: String::new(),
+        rolled_back: false,
+    };
+
+    let mm = format_event_row(&ev, 1_700_001_992, true);
+    let json_str = minimessage_to_json(&mm);
+    let parsed: serde_json::Value = serde_json::from_str(&json_str).expect("valid JSON component");
+
+    let mut visible = String::new();
+    collect_visible_text(&parsed, &mut visible);
+    assert!(
+        visible.contains("CaptainChuuni broke #deepslate_diamond_ore (x-565/y-24/z-198/world)"),
+        "unexpected visible text: {visible:?}"
+    );
+    assert!(
+        !visible.contains("Click to teleport")
+            && !visible.contains("'>")
+            && !visible.contains("<hover")
+            && !visible.contains("<click")
+            && !visible.contains("<#"),
+        "raw MiniMessage markup leaked into visible chat text: {visible:?}"
+    );
+
+    let extra = parsed["extra"].as_array().expect("multi-segment extra array");
+    let coord_seg = extra
+        .iter()
+        .find(|seg| seg["text"].as_str() == Some("(x-565/y-24/z-198/world)"))
+        .expect("coordinate segment present");
+    assert_eq!(coord_seg["color"].as_str(), Some("dark_gray"));
+    assert_eq!(
+        coord_seg["click_event"],
+        serde_json::json!({
+            "action": "run_command",
+            "command": "/co tp world -565 -24 -198"
+        })
+    );
+    assert_eq!(
+        coord_seg["hover_event"],
+        serde_json::json!({
+            "action": "show_text",
+            "value": {
+                "text": "Click to teleport",
+                "color": "gray"
+            }
+        })
+    );
+
+    // Hex colors (`#31B0E6`) must survive on actor and block segments.
+    let actor_seg = extra
+        .iter()
+        .find(|seg| seg["text"].as_str() == Some("CaptainChuuni"))
+        .expect("actor segment present");
+    assert_eq!(actor_seg["color"].as_str(), Some("#31B0E6"));
+    let block_seg = extra
+        .iter()
+        .find(|seg| seg["text"].as_str() == Some("#deepslate_diamond_ore"))
+        .expect("block segment present");
+    assert_eq!(block_seg["color"].as_str(), Some("#31B0E6"));
+
+    // Escaped untrusted world/actor strings with quotes/angle brackets must stay safe.
+    let mut tricky = ev.clone();
+    tricky.actor_name = "<red>Bad'Actor\\".to_string();
+    tricky.world_name = "o'world".to_string();
+    let tricky_json: serde_json::Value =
+        serde_json::from_str(&minimessage_to_json(&format_event_row(&tricky, 1_700_001_992, true)))
+            .expect("valid JSON for tricky input");
+    let mut tricky_vis = String::new();
+    collect_visible_text(&tricky_json, &mut tricky_vis);
+    assert!(tricky_vis.contains("<red>Bad'Actor\\"), "literal escaped actor preserved: {tricky_vis:?}");
+    assert!(!tricky_vis.contains("Click to teleport"), "no hover leak on quoted world: {tricky_vis:?}");
+    let tricky_coord = tricky_json["extra"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|seg| seg["text"].as_str() == Some("(x-565/y-24/z-198/o'world)"))
+        .expect("tricky coord segment");
+    assert_eq!(
+        tricky_coord["click_event"]["command"].as_str(),
+        Some("/co tp o'world -565 -24 -198")
+    );
+
+    // Pagination footer buttons carry valid run_command click events & hover tooltips.
+    let many: Vec<ResolvedEvent> = (0..12).map(|i| ResolvedEvent { seq_id: i, ..ev.clone() }).collect();
+    let page_lines = format_page_with_cap("Lookup Results", &many, 2, 5, 1_700_001_992, true, "/co l", false);
+    let footer_json: serde_json::Value =
+        serde_json::from_str(&minimessage_to_json(page_lines.last().unwrap())).expect("valid footer JSON");
+    let footer_extra = footer_json["extra"].as_array().unwrap();
+    let prev = footer_extra.iter().find(|s| s["text"].as_str() == Some("[◀]")).expect("prev button");
+    let next = footer_extra.iter().find(|s| s["text"].as_str() == Some("[▶]")).expect("next button");
+    assert_eq!(prev["click_event"]["command"].as_str(), Some("/co l 1"));
+    assert_eq!(next["click_event"]["command"].as_str(), Some("/co l 3"));
+    assert_eq!(prev["hover_event"]["value"]["text"].as_str(), Some("Previous page"));
+    assert_eq!(next["hover_event"]["value"]["text"].as_str(), Some("Next page"));
+
+    // Help usage placeholders like `<params>` remain visible as literal text.
+    let help_lines = format_help();
+    let lookup_help: serde_json::Value =
+        serde_json::from_str(&minimessage_to_json(&help_lines[2])).expect("valid help JSON");
+    let mut help_vis = String::new();
+    collect_visible_text(&lookup_help, &mut help_vis);
+    assert!(help_vis.contains("/co lookup <params>"), "help placeholder preserved: {help_vis:?}");
+}
+
+#[test]
+fn lookup_short_and_long_parameter_aliases_parse_equivalently_and_complete() {
+    use blocklog_core::complete::{SUBCOMMANDS, param_key_suggestions};
+
+    let cfg = BlockLogConfig::default();
+    let mut store = BlockLogStore::open(&MemFileBackend::default(), cfg.clone());
+    let wid = store.dict.intern_world("minecraft:overworld", "world");
+    let _alice = store.dict.intern_cause("CaptainChuuni");
+    let _ore = store.dict.intern_symbol("minecraft:deepslate_diamond_ore");
+    let _stone = store.dict.intern_symbol("minecraft:stone");
+
+    let origin = QueryOrigin { world_id: Some(wid), x: 10, y: 64, z: -20 };
+    let now = 1_700_010_000;
+
+    let short_args: Vec<String> = [
+        "u:CaptainChuuni",
+        "t:2h",
+        "a:-block",
+        "b:deepslate_diamond_ore",
+        "r:10",
+        "e:stone",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+    let long_args: Vec<String> = [
+        "user:CaptainChuuni",
+        "time:2h",
+        "action:-block",
+        "include:deepslate_diamond_ore",
+        "radius:10",
+        "exclude:stone",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+    let hash_block_args: Vec<String> = [
+        "u:CaptainChuuni",
+        "t:2h",
+        "a:break",
+        "b:#deepslate_diamond_ore",
+        "#global",
+    ]
+    .iter()
+    .map(|s| (*s).to_string())
+    .collect();
+
+    let q_short = parse_query(&short_args, Some(&origin), &store.dict, &cfg, now, QueryMode::Lookup).unwrap();
+    let q_long = parse_query(&long_args, Some(&origin), &store.dict, &cfg, now, QueryMode::Lookup).unwrap();
+    let q_hash = parse_query(&hash_block_args, Some(&origin), &store.dict, &cfg, now, QueryMode::Lookup).unwrap();
+
+    assert_eq!(q_short.time_from, q_long.time_from);
+    assert_eq!(q_short.time_to, q_long.time_to);
+    assert_eq!(q_short.action_mask, q_long.action_mask);
+    assert_eq!(q_short.spatial, q_long.spatial);
+    assert_eq!(q_short.include_actors, q_long.include_actors);
+    assert_eq!(q_short.include_symbols, q_long.include_symbols);
+    assert_eq!(q_short.exclude_symbols, q_long.exclude_symbols);
+    assert!(!q_short.is_unsatisfiable());
+
+    // Leading `#` on block filter (`b:#deepslate_diamond_ore`) and standalone `#global` work too.
+    assert_eq!(q_hash.include_symbols, q_short.include_symbols);
+    assert_eq!(q_hash.action_mask, q_short.action_mask);
+    assert_eq!(q_hash.spatial, SpatialFilter::Global);
+
+    // Tab completion suggests concise short keys (including `b:`) on empty prefix,
+    // and also suggests long-form aliases when typing a non-empty prefix.
+    let empty_keys = param_key_suggestions("lookup", "");
+    assert!(empty_keys.contains(&"u:".to_string()));
+    assert!(empty_keys.contains(&"t:".to_string()));
+    assert!(empty_keys.contains(&"a:".to_string()));
+    assert!(empty_keys.contains(&"b:".to_string()));
+    assert!(empty_keys.contains(&"i:".to_string()));
+    assert!(empty_keys.contains(&"r:".to_string()));
+    assert!(empty_keys.contains(&"e:".to_string()));
+    assert!(param_key_suggestions("l", "ti").contains(&"time:".to_string()));
+    assert!(param_key_suggestions("l", "ac").contains(&"action:".to_string()));
+    assert!(param_key_suggestions("l", "in").contains(&"include:".to_string()));
+    assert!(param_key_suggestions("l", "bl").contains(&"block:".to_string()));
+    assert!(param_key_suggestions("l", "ra").contains(&"radius:".to_string()));
+    assert!(param_key_suggestions("l", "ex").contains(&"exclude:".to_string()));
+
+    // Verify blocklog/plugin.toml declares Brigadier `[[command]]` trees for all 3 roots and every subcommand.
+    let manifest = include_str!("../../blocklog/plugin.toml");
+    for root in ["name = \"co\"", "name = \"core\"", "name = \"coreprotect\""] {
+        assert!(manifest.contains(root), "plugin.toml missing Brigadier root {root}");
+    }
+    for spec in SUBCOMMANDS {
+        let needle = format!("path = \"{}\"", spec.name);
+        assert!(manifest.contains(&needle), "plugin.toml missing Brigadier subcommand {needle}");
+    }
+}

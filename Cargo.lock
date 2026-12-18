@@ -23,11 +23,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "beichen-plugin-fmt"
-version = "0.4.0"
-source = "git+https://github.com/beichenmc/beichenmc.git?tag=v0.4.0-mc26.4#e574094a921b894f02534aae7c30806890175822"
-
-[[package]]
 name = "bitflags"
 version = "2.13.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -44,10 +39,9 @@ dependencies = [
 
 [[package]]
 name = "blocklog"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "beichen-plugin-bindings",
- "beichen-plugin-fmt",
  "blocklog-core",
  "parking_lot",
  "uuid",
@@ -55,11 +49,12 @@ dependencies = [
 
 [[package]]
 name = "blocklog-core"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "crc32fast",
  "flate2",
  "serde",
+ "serde_json",
  "serde_yaml",
  "uuid",
 ]

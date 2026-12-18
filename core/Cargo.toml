@@ -12,3 +12,6 @@ flate2 = { version = "1", default-features = false, features = ["rust_backend"] 
 serde.workspace = true
 serde_yaml = "0.9"
 uuid.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

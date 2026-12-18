@@ -73,11 +73,50 @@ pub fn subcommand_permission(sub: &str) -> Option<&'static str> {
 /// on top by the guest; these keys need no store access.
 pub fn param_keys_for(sub: &str) -> Option<&'static [&'static str]> {
     match sub.to_ascii_lowercase().as_str() {
-        "lookup" | "l" => Some(&["u:", "t:", "r:", "a:", "i:", "e:", "w:", "p:", "#count", "#verbose"]),
+        "lookup" | "l" => Some(&[
+            "u:", "t:", "r:", "a:", "b:", "i:", "e:", "w:", "p:", "#count", "#verbose", "#global",
+        ]),
         "rollback" | "rb" | "restore" | "rs" => Some(&[
-            "u:", "t:", "r:", "a:", "i:", "e:", "w:", "#preview", "#silent", "#verbose",
+            "u:", "t:", "r:", "a:", "b:", "i:", "e:", "w:", "#preview", "#silent", "#verbose",
         ]),
         "purge" => Some(&["t:", "w:", "#optimize"]),
         _ => None,
     }
+}
+
+/// Long-form parameter aliases accepted alongside the short `key:` shorthands.
+pub fn long_param_keys_for(sub: &str) -> &'static [&'static str] {
+    match sub.to_ascii_lowercase().as_str() {
+        "lookup" | "l" => &[
+            "user:", "time:", "radius:", "action:", "block:", "include:", "exclude:", "world:",
+            "page:",
+        ],
+        "rollback" | "rb" | "restore" | "rs" => &[
+            "user:", "time:", "radius:", "action:", "block:", "include:", "exclude:", "world:",
+        ],
+        "purge" => &["time:", "world:"],
+        _ => &[],
+    }
+}
+
+/// Parameter-key completions for `cur` (lowercase prefix). Offers concise short
+/// keys when `cur` is empty and additionally matches long-form aliases when the
+/// user types a non-empty prefix such as `ti` (`time:`), `ac` (`action:`),
+/// `in` (`include:`), `bl` (`block:`), `ra` (`radius:`), or `ex` (`exclude:`).
+pub fn param_key_suggestions(sub: &str, cur: &str) -> Vec<String> {
+    let cur_lc = cur.to_ascii_lowercase();
+    let mut out: Vec<String> = param_keys_for(sub)
+        .unwrap_or(&[])
+        .iter()
+        .filter(|k| k.starts_with(&cur_lc))
+        .map(|k| (*k).to_string())
+        .collect();
+    if !cur_lc.is_empty() {
+        for long_key in long_param_keys_for(sub) {
+            if long_key.starts_with(&cur_lc) && !out.iter().any(|k| k == long_key) {
+                out.push((*long_key).to_string());
+            }
+        }
+    }
+    out
 }

@@ -282,7 +282,7 @@ impl GlobalDict {
     /// properties (`stone` matches `minecraft:stone` and `minecraft:stone[...]` if any;
     /// `oak_stairs` matches `minecraft:oak_stairs[facing=north,half=bottom]`).
     pub fn matching_symbols(&self, filter: &str) -> Vec<u32> {
-        let raw = filter.trim().to_ascii_lowercase();
+        let raw = filter.trim().trim_start_matches('#').to_ascii_lowercase();
         if raw.is_empty() {
             return Vec::new();
         }

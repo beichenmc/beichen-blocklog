@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.1.8 - 2026-12-18
+- Replace the basic `minimessage_to_json` call with a full quote-aware MiniMessage -> Minecraft 26.4 JSON component serializer in `blocklog-core` supporting `<click:run_command:'...'>`, `<hover:show_text:'...'>`, `#RRGGBB` hex colors, `\<`/`\>` escaping, and unknown-tag literal preservation — fixing raw `Click to teleport'>` markup leakage on `/co lookup` rows and restoring clickable teleport links and `[◀]`/`[▶]` pagination buttons.
+- Declare Brigadier `[[command]]` subcommand trees in `blocklog/plugin.toml` for `/co`, `/core`, and `/coreprotect` (with typed arguments and per-subcommand permissions) for native client tab-completion.
+- Complete and test both short (`u:`, `t:`, `r:`, `a:`, `b:`, `i:`, `e:`, `w:`, `p:`, `#global`) and long (`user:`, `time:`, `radius:`, `action:`, `block:`, `include:`, `exclude:`, `world:`, `page:`) lookup parameters, optional `#` block-name prefixes (`b:#deepslate_diamond_ore`), and 3-arg/4-arg `/co tp` coordinate handling.
+
 ## v0.1.7 - 2026-12-17
 - Register inspector `PlayerInteract`, `BlockBreak`, and `BlockPlace` handlers with `ignore_cancelled = true` so `/co i` no longer double-fires on events already cancelled by builder/WorldEdit tools or protection plugins.
 

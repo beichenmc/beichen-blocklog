@@ -188,6 +188,10 @@ pub fn parse_query(
                 optimize = true;
                 continue;
             }
+            "#global" => {
+                radius_opt = Some(RadiusSpec::Global);
+                continue;
+            }
             _ => {}
         }
 
@@ -566,8 +570,10 @@ pub fn parse_action_mask(spec: &str) -> Result<u32, String> {
                     | ActionKind::BlockDecay.bit()
                     | ActionKind::PortalCreate.bit()
             }
-            "+block" | "place" => ActionKind::BlockPlace.bit() | ActionKind::PortalCreate.bit(),
-            "-block" | "break" => {
+            "+block" | "+blocks" | "place" | "places" => {
+                ActionKind::BlockPlace.bit() | ActionKind::PortalCreate.bit()
+            }
+            "-block" | "-blocks" | "break" | "breaks" => {
                 ActionKind::BlockBreak.bit()
                     | ActionKind::BlockExplode.bit()
                     | ActionKind::BlockDecay.bit()
@@ -580,12 +586,12 @@ pub fn parse_action_mask(spec: &str) -> Result<u32, String> {
             "container" | "containers" => {
                 ActionKind::ContainerAdd.bit() | ActionKind::ContainerRemove.bit()
             }
-            "+container" => ActionKind::ContainerAdd.bit(),
-            "-container" => ActionKind::ContainerRemove.bit(),
+            "+container" | "+containers" => ActionKind::ContainerAdd.bit(),
+            "-container" | "-containers" => ActionKind::ContainerRemove.bit(),
             "item" | "items" => ActionKind::ItemDrop.bit() | ActionKind::ItemPickup.bit(),
-            "+item" | "pickup" => ActionKind::ItemPickup.bit(),
-            "-item" | "drop" => ActionKind::ItemDrop.bit(),
-            "kill" | "kills" | "entity" => ActionKind::EntityKill.bit(),
+            "+item" | "+items" | "pickup" | "pickups" => ActionKind::ItemPickup.bit(),
+            "-item" | "-items" | "drop" | "drops" => ActionKind::ItemDrop.bit(),
+            "kill" | "kills" | "entity" | "entities" => ActionKind::EntityKill.bit(),
             "chat" | "message" | "messages" => ActionKind::PlayerChat.bit(),
             "command" | "commands" | "cmd" => ActionKind::PlayerCommand.bit(),
             "session" | "sessions" => {

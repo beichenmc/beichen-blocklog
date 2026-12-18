@@ -15,7 +15,6 @@ fast-batch = []
 
 [dependencies]
 beichen-plugin-bindings.workspace = true
-beichen-plugin-fmt.workspace = true
 blocklog-core = { path = "../core" }
 parking_lot.workspace = true
 uuid.workspace = true

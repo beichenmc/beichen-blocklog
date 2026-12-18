@@ -240,7 +240,7 @@ fn now_sec() -> i64 {
 }
 
 fn send_mm(target: &ChatTarget, mm: &str) {
-    let json = beichen_plugin_fmt::minimessage_to_json(mm);
+    let json = blocklog_core::format::minimessage_to_json(mm);
     server::send_chat(target, &json);
 }
 
@@ -1443,24 +1443,52 @@ fn handle_command(sender: CommandSender, args: Vec<String>) {
                 send_mm(&target, &format!("{PREFIX}<red>Only players can teleport.</red>"));
                 return;
             };
-            if rest.len() < 4 {
+            let (world_key, x, y, z) = if rest.len() >= 4 {
+                let resolved_world = rt
+                    .store
+                    .dict
+                    .find_world(&rest[0])
+                    .and_then(|wid| rt.store.dict.world(wid).map(|w| w.key.clone()))
+                    .or_else(|| {
+                        world::list_worlds()
+                            .into_iter()
+                            .find(|w| {
+                                w.id.eq_ignore_ascii_case(&rest[0])
+                                    || w.name.eq_ignore_ascii_case(&rest[0])
+                            })
+                            .map(|w| w.id)
+                    })
+                    .unwrap_or_else(|| rest[0].clone());
+                let (Ok(x), Ok(y), Ok(z)) = (
+                    rest[1].parse::<f64>(),
+                    rest[2].parse::<f64>(),
+                    rest[3].parse::<f64>(),
+                ) else {
+                    send_mm(&target, &format!("{PREFIX}<red>Invalid coordinates.</red>"));
+                    return;
+                };
+                (resolved_world, x, y, z)
+            } else if rest.len() == 3 {
+                let (Ok(x), Ok(y), Ok(z)) = (
+                    rest[0].parse::<f64>(),
+                    rest[1].parse::<f64>(),
+                    rest[2].parse::<f64>(),
+                ) else {
+                    send_mm(&target, &format!("{PREFIX}<red>Invalid coordinates.</red>"));
+                    return;
+                };
+                let cur_world = server::get_player_info(uid)
+                    .map(|info| info.world)
+                    .unwrap_or_else(|| "minecraft:overworld".to_string());
+                (cur_world, x, y, z)
+            } else {
                 send_mm(&target, &format!("{PREFIX}<gray>Usage: /co tp <world> <x> <y> <z></gray>"));
                 return;
-            }
-            let world_key = rt
-                .store
-                .dict
-                .find_world(&rest[0])
-                .and_then(|wid| rt.store.dict.world(wid).map(|w| w.key.clone()))
-                .unwrap_or_else(|| rest[0].clone());
-            let (Ok(x), Ok(y), Ok(z)) = (
-                rest[1].parse::<f64>(),
-                rest[2].parse::<f64>(),
-                rest[3].parse::<f64>(),
-            ) else {
+            };
+            if !x.is_finite() || !y.is_finite() || !z.is_finite() {
                 send_mm(&target, &format!("{PREFIX}<red>Invalid coordinates.</red>"));
                 return;
-            };
+            }
             player::teleport(
                 uid,
                 &Location {
@@ -2394,12 +2422,7 @@ impl Guest for BlockLogPlugin {
         let Some(rt) = guard.as_ref() else {
             // Static keys need no store access; offer them even while the
             // runtime is not (yet) available.
-            return blocklog_core::complete::param_keys_for(&sub)
-                .unwrap_or(&[])
-                .iter()
-                .filter(|k| k.starts_with(&cur))
-                .map(|k| (*k).to_string())
-                .collect();
+            return blocklog_core::complete::param_key_suggestions(&sub, &cur);
         };
 
         if matches!(sub.as_str(), "teleport" | "tp") {
@@ -2585,12 +2608,7 @@ impl Guest for BlockLogPlugin {
                 }
             }
 
-            let candidates: &[&str] = blocklog_core::complete::param_keys_for(&sub).unwrap_or(&[]);
-            for c in candidates {
-                if c.starts_with(&cur) {
-                    out.push((*c).to_string());
-                }
-            }
+            out.extend(blocklog_core::complete::param_key_suggestions(&sub, &cur));
             return out;
         }
         Vec::new()
