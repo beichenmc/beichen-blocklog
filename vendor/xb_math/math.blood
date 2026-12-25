@@ -1,0 +1,733 @@
+/// Pure MC 26.4 math, geometry, trig-table, and non-spanning palette bit-packing primitives.
+/// Zero host capabilities (`caps: []`).
+namespace xb_math
+
+/// Collision axis epsilon matching vanilla `AABB` / `VoxelShape` collision resolution.
+pub const COLLIDE_EPS: f64 = 1.0e-7
+
+/// Degrees-to-radians and radians-to-degrees constants matching vanilla `Mth`.
+pub const DEG_TO_RAD: f32 = 0.017453292
+pub const RAD_TO_DEG: f32 = 57.295776
+pub const MTH_EPSILON: f32 = 1.0e-5
+
+/// `Mth.SIN_QUANTIZATION` scale (`65536 / (2 * PI)`).
+pub const SIN_SCALE: f64 = 10430.378350470453
+pub const COS_OFFSET: f64 = 16384.0
+pub const SIN_TABLE_LEN: u64 = 65536
+
+// ---------------------------------------------------------------------------
+// Direction
+// ---------------------------------------------------------------------------
+
+/// Cardinal 3D block face direction matching vanilla `Direction` 3D ordinal order.
+@derive(Copy, Eq, Hash, Show)
+pub enum Direction {
+    Down
+    Up
+    North
+    South
+    West
+    East
+}
+
+pub fn Direction.step_x(d: Direction) -> i32 {
+    match d {
+        .West => -1,
+        .East => 1,
+        _ => 0,
+    }
+}
+
+pub fn Direction.step_y(d: Direction) -> i32 {
+    match d {
+        .Down => -1,
+        .Up => 1,
+        _ => 0,
+    }
+}
+
+pub fn Direction.step_z(d: Direction) -> i32 {
+    match d {
+        .North => -1,
+        .South => 1,
+        _ => 0,
+    }
+}
+
+pub fn Direction.opposite(d: Direction) -> Direction {
+    match d {
+        .Down => Direction.Up,
+        .Up => Direction.Down,
+        .North => Direction.South,
+        .South => Direction.North,
+        .West => Direction.East,
+        .East => Direction.West,
+    }
+}
+
+pub fn Direction.index(d: Direction) -> u8 {
+    match d {
+        .Down => 0u8,
+        .Up => 1u8,
+        .North => 2u8,
+        .South => 3u8,
+        .West => 4u8,
+        .East => 5u8,
+    }
+}
+
+pub fn Direction.from_index(idx: u8) -> Option<Direction> {
+    match idx {
+        0u8 => .Some(Direction.Down),
+        1u8 => .Some(Direction.Up),
+        2u8 => .Some(Direction.North),
+        3u8 => .Some(Direction.South),
+        4u8 => .Some(Direction.West),
+        5u8 => .Some(Direction.East),
+        _ => .None,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// BlockPos / ChunkPos / SectionPos
+// ---------------------------------------------------------------------------
+
+/// Integer block coordinate. Packs as MC 26.4 26/12/26-bit long (X: 26, Z: 26, Y: 12).
+@derive(Copy, Eq, Hash, Show)
+pub struct BlockPos {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+/// Integer chunk coordinate `(x >> 4, z >> 4)`.
+@derive(Copy, Eq, Hash, Show)
+pub struct ChunkPos {
+    pub x: i32,
+    pub z: i32,
+}
+
+/// Integer 16x16x16 section coordinate. Packs as 22/20/22-bit long (X: 22, Z: 22, Y: 20).
+@derive(Copy, Eq, Hash, Show)
+pub struct SectionPos {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+pub const BlockPos.ZERO: BlockPos = BlockPos { x: 0, y: 0, z: 0 }
+
+pub fn BlockPos.new(x: i32, y: i32, z: i32) -> BlockPos {
+    BlockPos { x, y, z }
+}
+
+@overflow(wrap)
+pub fn BlockPos.offset(p: BlockPos, dx: i32, dy: i32, dz: i32) -> BlockPos {
+    BlockPos { x: p.x + dx, y: p.y + dy, z: p.z + dz }
+}
+
+@overflow(wrap)
+pub fn BlockPos.offset_dir(p: BlockPos, d: Direction, steps: i32) -> BlockPos {
+    p.offset(d.step_x() * steps, d.step_y() * steps, d.step_z() * steps)
+}
+
+pub fn BlockPos.chunk_pos(p: BlockPos) -> ChunkPos {
+    ChunkPos { x: p.x >> 4, z: p.z >> 4 }
+}
+
+pub fn BlockPos.section_y(p: BlockPos) -> i32 {
+    p.y >> 4
+}
+
+pub fn BlockPos.section_pos(p: BlockPos) -> SectionPos {
+    SectionPos { x: p.x >> 4, y: p.y >> 4, z: p.z >> 4 }
+}
+
+/// MC 26.4 `BlockPos.asLong`: `((x & 0x3FFFFFF) << 38) | ((z & 0x3FFFFFF) << 12) | (y & 0xFFF)`.
+pub fn BlockPos.pack_long(p: BlockPos) -> i64 {
+    let x = p.x.to_i64() & 0x3FFFFFF
+    let y = p.y.to_i64() & 0xFFF
+    let z = p.z.to_i64() & 0x3FFFFFF
+    (x << 38) | (z << 12) | y
+}
+
+/// MC 26.4 `BlockPos.of`: sign-extends 26-bit X, 12-bit Y, 26-bit Z.
+pub fn BlockPos.unpack_long(packed: i64) -> BlockPos {
+    let x = (packed >> 38).to_i32()
+    let y = ((packed << 52) >> 52).to_i32()
+    let z = ((packed << 26) >> 38).to_i32()
+    BlockPos { x, y, z }
+}
+
+pub fn BlockPos.manhattan_dist(a: BlockPos, b: BlockPos) -> i32 {
+    let dx = (a.x.to_i64() - b.x.to_i64()).abs()
+    let dy = (a.y.to_i64() - b.y.to_i64()).abs()
+    let dz = (a.z.to_i64() - b.z.to_i64()).abs()
+    (dx + dy + dz).to_i32()
+}
+
+@overflow(wrap)
+pub fn BlockPos.dist_sq(a: BlockPos, b: BlockPos) -> i64 {
+    let dx = a.x.to_i64() - b.x.to_i64()
+    let dy = a.y.to_i64() - b.y.to_i64()
+    let dz = a.z.to_i64() - b.z.to_i64()
+    dx * dx + dy * dy + dz * dz
+}
+
+pub fn ChunkPos.new(x: i32, z: i32) -> ChunkPos {
+    ChunkPos { x, z }
+}
+
+/// MC `ChunkPos.asLong`: `(x as u32) | ((z as u32) << 32)`.
+pub fn ChunkPos.pack_long(c: ChunkPos) -> i64 {
+    let lo = c.x.cast_unsigned().to_u64()
+    let hi = c.z.cast_unsigned().to_u64()
+    (lo | (hi << 32)).cast_signed()
+}
+
+pub fn ChunkPos.unpack_long(packed: i64) -> ChunkPos {
+    let bits = packed.cast_unsigned()
+    ChunkPos {
+        x: (bits & 0xFFFFFFFF).to_u32().cast_signed(),
+        z: (bits >> 32).to_u32().cast_signed(),
+    }
+}
+
+@overflow(wrap)
+pub fn ChunkPos.min_block_x(c: ChunkPos) -> i32 { c.x << 4 }
+
+@overflow(wrap)
+pub fn ChunkPos.min_block_z(c: ChunkPos) -> i32 { c.z << 4 }
+
+pub fn ChunkPos.region_x(c: ChunkPos) -> i32 { c.x >> 5 }
+pub fn ChunkPos.region_z(c: ChunkPos) -> i32 { c.z >> 5 }
+pub fn ChunkPos.local_x(c: ChunkPos) -> i32 { c.x & 31 }
+pub fn ChunkPos.local_z(c: ChunkPos) -> i32 { c.z & 31 }
+
+pub fn SectionPos.new(x: i32, y: i32, z: i32) -> SectionPos {
+    SectionPos { x, y, z }
+}
+
+pub fn SectionPos.from_block(p: BlockPos) -> SectionPos {
+    SectionPos { x: p.x >> 4, y: p.y >> 4, z: p.z >> 4 }
+}
+
+/// MC `SectionPos.asLong`: `((x & 0x3FFFFF) << 42) | ((z & 0x3FFFFF) << 20) | (y & 0xFFFFF)`.
+pub fn SectionPos.pack_long(s: SectionPos) -> i64 {
+    let x = s.x.to_i64() & 0x3FFFFF
+    let y = s.y.to_i64() & 0xFFFFF
+    let z = s.z.to_i64() & 0x3FFFFF
+    (x << 42) | (z << 20) | y
+}
+
+pub fn SectionPos.unpack_long(packed: i64) -> SectionPos {
+    let x = (packed >> 42).to_i32()
+    let y = ((packed << 44) >> 44).to_i32()
+    let z = ((packed << 22) >> 42).to_i32()
+    SectionPos { x, y, z }
+}
+
+@overflow(wrap)
+pub fn SectionPos.min_block_x(s: SectionPos) -> i32 { s.x << 4 }
+
+@overflow(wrap)
+pub fn SectionPos.min_block_y(s: SectionPos) -> i32 { s.y << 4 }
+
+@overflow(wrap)
+pub fn SectionPos.min_block_z(s: SectionPos) -> i32 { s.z << 4 }
+
+@overflow(wrap)
+pub fn SectionPos.center(s: SectionPos) -> BlockPos {
+    BlockPos { x: (s.x << 4) + 8, y: (s.y << 4) + 8, z: (s.z << 4) + 8 }
+}
+
+// ---------------------------------------------------------------------------
+// Vec3
+// ---------------------------------------------------------------------------
+
+/// 3D double-precision vector matching vanilla `Vec3`.
+@derive(Copy, Show)
+pub struct Vec3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+pub const Vec3.ZERO: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+
+pub fn Vec3.new(x: f64, y: f64, z: f64) -> Vec3 {
+    Vec3 { x, y, z }
+}
+
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn Vec3.scale(v: Vec3, s: f64) -> Vec3 {
+    Vec3 { x: v.x * s, y: v.y * s, z: v.z * s }
+}
+
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f64 {
+    a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 {
+    Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x,
+    }
+}
+
+pub fn Vec3.length_sq(v: Vec3) -> f64 {
+    v.x * v.x + v.y * v.y + v.z * v.z
+}
+
+pub fn Vec3.length(v: Vec3) -> f64 {
+    (v.x * v.x + v.y * v.y + v.z * v.z).sqrt()
+}
+
+pub fn Vec3.normalize(v: Vec3) -> Vec3 {
+    let len = v.length()
+    if len < 1.0e-4 {
+        Vec3.ZERO
+    } else {
+        Vec3 { x: v.x / len, y: v.y / len, z: v.z / len }
+    }
+}
+
+pub fn Vec3.dist_sq(a: Vec3, b: Vec3) -> f64 {
+    let dx = a.x - b.x
+    let dy = a.y - b.y
+    let dz = a.z - b.z
+    dx * dx + dy * dy + dz * dz
+}
+
+// ---------------------------------------------------------------------------
+// Aabb
+// ---------------------------------------------------------------------------
+
+/// Axis-aligned bounding box matching vanilla `AABB`.
+@derive(Copy, Show)
+pub struct Aabb {
+    pub min_x: f64,
+    pub min_y: f64,
+    pub min_z: f64,
+    pub max_x: f64,
+    pub max_y: f64,
+    pub max_z: f64,
+}
+
+pub const Aabb.UNIT: Aabb = Aabb {
+    min_x: 0.0,
+    min_y: 0.0,
+    min_z: 0.0,
+    max_x: 1.0,
+    max_y: 1.0,
+    max_z: 1.0,
+}
+
+pub fn Aabb.new(
+    min_x: f64,
+    min_y: f64,
+    min_z: f64,
+    max_x: f64,
+    max_y: f64,
+    max_z: f64,
+) -> Aabb {
+    Aabb { min_x, min_y, min_z, max_x, max_y, max_z }
+}
+
+pub fn Aabb.from_block(pos: BlockPos) -> Aabb {
+    let fx = pos.x.to_f64()
+    let fy = pos.y.to_f64()
+    let fz = pos.z.to_f64()
+    Aabb {
+        min_x: fx,
+        min_y: fy,
+        min_z: fz,
+        max_x: fx + 1.0,
+        max_y: fy + 1.0,
+        max_z: fz + 1.0,
+    }
+}
+
+/// Vanilla `AABB.getSize()`: average of the three side lengths.
+pub fn Aabb.size(b: Aabb) -> f64 {
+    ((b.max_x - b.min_x) + (b.max_y - b.min_y) + (b.max_z - b.min_z)) / 3.0
+}
+
+pub fn Aabb.intersects(a: Aabb, b: Aabb) -> bool {
+    a.min_x < b.max_x
+        && a.max_x > b.min_x
+        && a.min_y < b.max_y
+        && a.max_y > b.min_y
+        && a.min_z < b.max_z
+        && a.max_z > b.min_z
+}
+
+/// Half-open containment `[min, max)` matching vanilla `AABB.contains`.
+pub fn Aabb.contains(b: Aabb, x: f64, y: f64, z: f64) -> bool {
+    x >= b.min_x && x < b.max_x && y >= b.min_y && y < b.max_y && z >= b.min_z && z < b.max_z
+}
+
+pub fn Aabb.contains_vec(b: Aabb, p: Vec3) -> bool {
+    b.contains(p.x, p.y, p.z)
+}
+
+pub fn Aabb.inflate(b: Aabb, dx: f64, dy: f64, dz: f64) -> Aabb {
+    Aabb {
+        min_x: b.min_x - dx,
+        min_y: b.min_y - dy,
+        min_z: b.min_z - dz,
+        max_x: b.max_x + dx,
+        max_y: b.max_y + dy,
+        max_z: b.max_z + dz,
+    }
+}
+
+pub fn Aabb.move_by(b: Aabb, dx: f64, dy: f64, dz: f64) -> Aabb {
+    Aabb {
+        min_x: b.min_x + dx,
+        min_y: b.min_y + dy,
+        min_z: b.min_z + dz,
+        max_x: b.max_x + dx,
+        max_y: b.max_y + dy,
+        max_z: b.max_z + dz,
+    }
+}
+
+/// Squared distance from point `p` to box `b`, 0.0 when inside.
+pub fn Aabb.distance_to_sqr(b: Aabb, p: Vec3) -> f64 {
+    let dx = std.f64.max(std.f64.max(b.min_x - p.x, p.x - b.max_x), 0.0)
+    let dy = std.f64.max(std.f64.max(b.min_y - p.y, p.y - b.max_y), 0.0)
+    let dz = std.f64.max(std.f64.max(b.min_z - p.z, p.z - b.max_z), 0.0)
+    dx * dx + dy * dy + dz * dz
+}
+
+priv fn non_empty_box(b: Aabb) -> bool {
+    (b.max_x - b.min_x) > COLLIDE_EPS
+        && (b.max_y - b.min_y) > COLLIDE_EPS
+        && (b.max_z - b.min_z) > COLLIDE_EPS
+}
+
+priv fn clip_axis_span(min_a: f64, max_a: f64, obstacle_min: f64, obstacle_max: f64, dist: f64) -> f64 {
+    if dist > 0.0 && max_a - COLLIDE_EPS < obstacle_min {
+        let gap = obstacle_min - max_a
+        if gap >= -COLLIDE_EPS {
+            return std.f64.min(dist, gap)
+        }
+    } else if dist < 0.0 && min_a + COLLIDE_EPS >= obstacle_max {
+        let gap = obstacle_max - min_a
+        if gap <= COLLIDE_EPS {
+            return std.f64.max(dist, gap)
+        }
+    }
+    dist
+}
+
+/// Clips motion `dist` along X for `moving` colliding against stationary `obstacle`.
+pub fn Aabb.clip_x(obstacle: Aabb, moving: Aabb, dist: f64) -> f64 {
+    if dist.abs() < COLLIDE_EPS {
+        return 0.0
+    }
+    if !non_empty_box(obstacle) {
+        return dist
+    }
+    if moving.min_y + COLLIDE_EPS >= obstacle.max_y || moving.max_y - COLLIDE_EPS < obstacle.min_y {
+        return dist
+    }
+    if moving.min_z + COLLIDE_EPS >= obstacle.max_z || moving.max_z - COLLIDE_EPS < obstacle.min_z {
+        return dist
+    }
+    clip_axis_span(moving.min_x, moving.max_x, obstacle.min_x, obstacle.max_x, dist)
+}
+
+/// Clips motion `dist` along Y for `moving` colliding against stationary `obstacle`.
+pub fn Aabb.clip_y(obstacle: Aabb, moving: Aabb, dist: f64) -> f64 {
+    if dist.abs() < COLLIDE_EPS {
+        return 0.0
+    }
+    if !non_empty_box(obstacle) {
+        return dist
+    }
+    if moving.min_x + COLLIDE_EPS >= obstacle.max_x || moving.max_x - COLLIDE_EPS < obstacle.min_x {
+        return dist
+    }
+    if moving.min_z + COLLIDE_EPS >= obstacle.max_z || moving.max_z - COLLIDE_EPS < obstacle.min_z {
+        return dist
+    }
+    clip_axis_span(moving.min_y, moving.max_y, obstacle.min_y, obstacle.max_y, dist)
+}
+
+/// Clips motion `dist` along Z for `moving` colliding against stationary `obstacle`.
+pub fn Aabb.clip_z(obstacle: Aabb, moving: Aabb, dist: f64) -> f64 {
+    if dist.abs() < COLLIDE_EPS {
+        return 0.0
+    }
+    if !non_empty_box(obstacle) {
+        return dist
+    }
+    if moving.min_x + COLLIDE_EPS >= obstacle.max_x || moving.max_x - COLLIDE_EPS < obstacle.min_x {
+        return dist
+    }
+    if moving.min_y + COLLIDE_EPS >= obstacle.max_y || moving.max_y - COLLIDE_EPS < obstacle.min_y {
+        return dist
+    }
+    clip_axis_span(moving.min_z, moving.max_z, obstacle.min_z, obstacle.max_z, dist)
+}
+
+// ---------------------------------------------------------------------------
+// Mth helpers
+// ---------------------------------------------------------------------------
+
+/// `floor` for values beyond the 32-bit range.
+pub fn floor_f64_i64(v: f64) -> i64 {
+    let i = v.to_i64()
+    if v < i.to_f64() { i - 1 } else { i }
+}
+
+/// `Mth.floor(double)` -> `i32`, saturating and guarding `i32.MIN`.
+pub fn floor_f64(v: f64) -> i32 {
+    let i = v.to_i32_sat()
+    if v < i.to_f64() && i != std.i32.MIN { i - 1 } else { i }
+}
+
+/// `Mth.floor(float)` -> `i32`, saturating and guarding `i32.MIN`.
+pub fn floor_f32(v: f32) -> i32 {
+    let i = v.to_i32_sat()
+    if v < i.to_f32() && i != std.i32.MIN { i - 1 } else { i }
+}
+
+/// `Mth.ceil(double)` -> `i32`, saturating and guarding `i32.MAX`.
+pub fn ceil_f64(v: f64) -> i32 {
+    let i = v.to_i32_sat()
+    if v > i.to_f64() && i != std.i32.MAX { i + 1 } else { i }
+}
+
+pub fn clamp_i32(v: i32, lo: i32, hi: i32) -> i32 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn clamp_i64(v: i64, lo: i64, hi: i64) -> i64 {
+    if v < lo { lo } else if v > hi { hi } else { v }
+}
+
+pub fn clamp_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    std.f32.min(std.f32.max(v, lo), hi)
+}
+
+pub fn clamp_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    std.f64.min(std.f64.max(v, lo), hi)
+}
+
+/// Finite clamp: maps NaN to `lo`, infinities to `lo`/`hi`.
+pub fn clamp_finite_f32(v: f32, lo: f32, hi: f32) -> f32 {
+    if std.f32.is_nan(v) { lo } else { clamp_f32(v, lo, hi) }
+}
+
+/// Finite clamp for `f64`: maps NaN to `lo`, infinities to `lo`/`hi`.
+pub fn clamp_finite_f64(v: f64, lo: f64, hi: f64) -> f64 {
+    if std.f64.is_nan(v) { lo } else { clamp_f64(v, lo, hi) }
+}
+
+/// Vanilla `Mth.lerp(delta, start, end)`.
+pub fn lerp(delta: f64, start: f64, end: f64) -> f64 {
+    start + delta * (end - start)
+}
+
+/// Vanilla `Mth.lerp(float, float, float)`.
+pub fn lerp_f32(delta: f32, start: f32, end: f32) -> f32 {
+    start + delta * (end - start)
+}
+
+/// Vanilla `Mth.inverseLerp(value, start, end)`.
+pub fn inverse_lerp(val: f64, start: f64, end: f64) -> f64 {
+    (val - start) / (end - start)
+}
+
+/// Vanilla `Mth.clampedLerp(start, end, delta)`.
+pub fn clamped_lerp(start: f64, end: f64, delta: f64) -> f64 {
+    if delta < 0.0 {
+        start
+    } else if delta > 1.0 {
+        end
+    } else {
+        lerp(delta, start, end)
+    }
+}
+
+/// Vanilla `Mth.wrapDegrees(float)`: folds angle into `[-180, 180)`.
+pub fn wrap_degrees_f32(angle: f32) -> f32 {
+    let n = angle % 360.0f32
+    if n >= 180.0f32 { n -= 360.0f32 }
+    if n < -180.0f32 { n += 360.0f32 }
+    n
+}
+
+/// Vanilla `Mth.wrapDegrees(double)`: folds angle into `[-180, 180)`.
+pub fn wrap_degrees_f64(angle: f64) -> f64 {
+    let n = angle % 360.0
+    if n >= 180.0 { n -= 360.0 }
+    if n < -180.0 { n += 360.0 }
+    n
+}
+
+/// Quantized 65536-step `Mth.sin(double)` matching MC's `Mth.SIN` table formula.
+pub fn sin(x: f64) -> f32 {
+    let idx = (x * SIN_SCALE).to_i64() & 65535
+    std.f64.sin(idx.to_f64() / SIN_SCALE).to_f32()
+}
+
+/// Quantized 65536-step `Mth.cos(double)` matching MC's `Mth.SIN` table formula.
+pub fn cos(x: f64) -> f32 {
+    let idx = (x * SIN_SCALE + COS_OFFSET).to_i64() & 65535
+    std.f64.sin(idx.to_f64() / SIN_SCALE).to_f32()
+}
+
+/// Quantized `Mth.sin(float)` using double-width product and nearest-step rounding;
+/// entry 32768 (exact pi step) reads `0.0` matching MC 26.4.
+pub fn sin_f32(x: f32) -> f32 {
+    let idx = (x.to_f64() * SIN_SCALE + 0.5).floor().to_i64() & 65535
+    if idx == 32768 { 0.0f32 } else { std.f64.sin(idx.to_f64() / SIN_SCALE).to_f32() }
+}
+
+/// Quantized `Mth.cos(float)` using double-width product and nearest-step rounding;
+/// entry 32768 reads `0.0` matching MC 26.4.
+pub fn cos_f32(x: f32) -> f32 {
+    let idx = (x.to_f64() * SIN_SCALE + COS_OFFSET + 0.5).floor().to_i64() & 65535
+    if idx == 32768 { 0.0f32 } else { std.f64.sin(idx.to_f64() / SIN_SCALE).to_f32() }
+}
+
+/// Precomputed 65536-entry `Mth.SIN` table for zero-alloc hot-path lookups.
+pub struct SinTable {
+    pub entries: Vec<f32>,
+}
+
+pub fn SinTable.build() -> SinTable {
+    let entries = Vec.with_capacity(SIN_TABLE_LEN)
+    for i in 0..SIN_TABLE_LEN {
+        entries.push(std.f64.sin(i.to_f64() / SIN_SCALE).to_f32())
+    }
+    SinTable { entries }
+}
+
+pub fn SinTable.sin(t: SinTable, x: f64) -> f32 {
+    let idx = ((x * SIN_SCALE).to_i64() & 65535).to_u64()
+    t.entries[idx]
+}
+
+pub fn SinTable.cos(t: SinTable, x: f64) -> f32 {
+    let idx = ((x * SIN_SCALE + COS_OFFSET).to_i64() & 65535).to_u64()
+    t.entries[idx]
+}
+
+pub fn SinTable.sin_f32(t: SinTable, x: f32) -> f32 {
+    let idx = ((x.to_f64() * SIN_SCALE + 0.5).floor().to_i64() & 65535).to_u64()
+    if idx == 32768 { 0.0f32 } else { t.entries[idx] }
+}
+
+pub fn SinTable.cos_f32(t: SinTable, x: f32) -> f32 {
+    let idx = ((x.to_f64() * SIN_SCALE + COS_OFFSET + 0.5).floor().to_i64() & 65535).to_u64()
+    if idx == 32768 { 0.0f32 } else { t.entries[idx] }
+}
+
+/// `Mth.fastInvSqrt(double)`: one Newton-Raphson step from the IEEE 754 bit-hack seed.
+@overflow(wrap)
+pub fn fast_inv_sqrt(x: f64) -> f64 {
+    let xhalf = 0.5 * x
+    let bits = std.f64.to_bits(x).cast_signed()
+    let i = 6910469410427058090i64 - (bits >> 1)
+    let y = std.f64.from_bits(i.cast_unsigned())
+    y * (1.5 - xhalf * y * y)
+}
+
+// ---------------------------------------------------------------------------
+// Non-spanning palette bit-packing (MC 1.16+ SimpleBitStorage, bits 1..=15)
+// ---------------------------------------------------------------------------
+
+/// Number of `u64` words required to store `count` entries of `bits` width without spanning longs.
+pub fn packed_u64_len(bits: u32, count: u64) -> u64 {
+    if bits == 0u32 || count == 0 {
+        return 0
+    }
+    let vpl = (64u32 / bits).to_u64()
+    (count + vpl - 1) / vpl
+}
+
+/// Packs `values` (non-spanning, `bits` in `1..=15`) into caller-provided `out` slice.
+/// Zero heap allocations. Returns number of `u64` words written.
+@overflow(wrap)
+pub fn pack_u64_array(bits: u32, values: [u32], mut out: [u64]) -> u64 {
+    let count = values.len()
+    if bits == 0u32 || count == 0 {
+        return 0
+    }
+    let vpl = (64u32 / bits).to_u64()
+    let words = (count + vpl - 1) / vpl
+    let mask = ((1u64 << bits.to_u64()) - 1)
+    let idx: u64 = 0
+    for w in 0..words {
+        let acc: u64 = 0
+        let shift: u64 = 0
+        for _ in 0..vpl {
+            if idx < count {
+                acc = acc | ((values[idx].to_u64() & mask) << shift)
+                idx += 1
+                shift += bits.to_u64()
+            }
+        }
+        out[w] = acc
+    }
+    words
+}
+
+/// Unpacks `count` entries (non-spanning, `bits` in `1..=15`) from `packed` into caller-provided `out`.
+/// Zero heap allocations. Returns number of entries written.
+@overflow(wrap)
+pub fn unpack_u64_array(bits: u32, packed: [u64], count: u64, mut out: [u32]) -> u64 {
+    if bits == 0u32 || count == 0 {
+        return 0
+    }
+    let vpl = (64u32 / bits).to_u64()
+    let words = (count + vpl - 1) / vpl
+    let mask = ((1u64 << bits.to_u64()) - 1)
+    let idx: u64 = 0
+    for w in 0..words {
+        let word = packed[w]
+        let shift: u64 = 0
+        for _ in 0..vpl {
+            if idx < count {
+                out[idx] = ((word >> shift) & mask).to_u32()
+                idx += 1
+                shift += bits.to_u64()
+            }
+        }
+    }
+    idx
+}
+
+/// Random-access read of entry `index` from a non-spanning packed `u64` array (`bits` in `1..=15`).
+@overflow(wrap)
+pub fn get_packed_u64(bits: u32, packed: [u64], index: u64) -> u32 {
+    let vpl = (64u32 / bits).to_u64()
+    let cell = index / vpl
+    let shift = (index - cell * vpl) * bits.to_u64()
+    let mask = (1u64 << bits.to_u64()) - 1
+    ((packed[cell] >> shift) & mask).to_u32()
+}
+
+/// Random-access write of entry `index` in a non-spanning packed `u64` array (`bits` in `1..=15`).
+@overflow(wrap)
+pub fn set_packed_u64(bits: u32, mut packed: [u64], index: u64, value: u32) {
+    let vpl = (64u32 / bits).to_u64()
+    let cell = index / vpl
+    let shift = (index - cell * vpl) * bits.to_u64()
+    let mask = (1u64 << bits.to_u64()) - 1
+    let cleared = packed[cell] & ((mask << shift) ^ std.u64.MAX)
+    packed[cell] = cleared | ((value.to_u64() & mask) << shift)
+}

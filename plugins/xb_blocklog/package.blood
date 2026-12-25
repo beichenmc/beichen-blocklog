@@ -1,0 +1,12 @@
+Package {
+    name: "xb_blocklog"
+    version: "1.0.0-alpha.1"
+    caps: []
+    deps: [
+        Dep { name: "xb_api", caps: [] },
+        Dep { name: "xb_math", caps: [] }
+    ]
+    ffi: Ffi {
+        symbols: ["xb_plugin_abi_version", "xb_plugin_on_event"]
+    }
+}

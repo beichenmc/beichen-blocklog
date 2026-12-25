@@ -1,0 +1,6 @@
+Workspace {
+    members: [
+        "vendor/*",
+        "plugins/*",
+    ]
+}

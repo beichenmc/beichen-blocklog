@@ -1,0 +1,8 @@
+Package {
+    name: "xb_api"
+    version: "0.1.0"
+    caps: []
+    deps: [
+        Dep { name: "xb_math", caps: [] }
+    ]
+}

@@ -1,0 +1,647 @@
+/// Pure-Blood Modding SDK types, payload framing, and `HotPluginContext` helpers.
+///
+/// Part of `xb_api` (`caps: []`). All structs and helpers copy strings and slices
+/// through `own_str` / `own_bytes` / `own_str_vec` so Tier-B `.so` mods never
+/// retain pointers into unloaded `.rodata` segments across `dlclose`.
+namespace xb_api
+
+// ---------------------------------------------------------------------------
+// Declarative custom content definitions (Phase 1 registration before freeze)
+// ---------------------------------------------------------------------------
+
+/// Custom item definition backed by a vanilla MC 26.4.1 base item and data components.
+@derive(Show)
+pub struct CustomItemDef {
+    pub id: str,
+    pub base_material: str,
+    pub display_name: str,
+    pub lore: Vec<str>,
+    pub item_model: str,
+    pub custom_model_data: i32,
+    pub max_stack_size: u8,
+    pub max_damage: u16,
+    pub attack_damage: f32,
+    pub attack_speed: f32,
+    pub mining_speed: f32,
+    pub tool_tier: str,
+    pub consumable_nutrition: i32,
+    pub consumable_saturation: f32,
+    pub equippable_slot: str,
+    pub enchantment_glint: bool,
+    pub custom_data_snbt: str,
+}
+
+pub fn CustomItemDef.new(id: str, base_material: str, display_name: str) -> CustomItemDef {
+    CustomItemDef {
+        id: own_str(id),
+        base_material: own_str(base_material),
+        display_name: own_str(display_name),
+        lore: [],
+        item_model: "",
+        custom_model_data: 0,
+        max_stack_size: 64u8,
+        max_damage: 0u16,
+        attack_damage: 0.0f32,
+        attack_speed: 0.0f32,
+        mining_speed: 0.0f32,
+        tool_tier: "",
+        consumable_nutrition: 0,
+        consumable_saturation: 0.0f32,
+        equippable_slot: "",
+        enchantment_glint: false,
+        custom_data_snbt: "",
+    }
+}
+
+pub fn CustomItemDef.own(def: CustomItemDef) -> CustomItemDef {
+    CustomItemDef {
+        id: own_str(def.id),
+        base_material: own_str(def.base_material),
+        display_name: own_str(def.display_name),
+        lore: own_str_vec(def.lore.view_of()),
+        item_model: own_str(def.item_model),
+        custom_model_data: def.custom_model_data,
+        max_stack_size: def.max_stack_size,
+        max_damage: def.max_damage,
+        attack_damage: def.attack_damage,
+        attack_speed: def.attack_speed,
+        mining_speed: def.mining_speed,
+        tool_tier: own_str(def.tool_tier),
+        consumable_nutrition: def.consumable_nutrition,
+        consumable_saturation: def.consumable_saturation,
+        equippable_slot: own_str(def.equippable_slot),
+        enchantment_glint: def.enchantment_glint,
+        custom_data_snbt: own_str(def.custom_data_snbt),
+    }
+}
+
+/// Custom crafting/smelting recipe definition.
+@derive(Show)
+pub struct CustomRecipeDef {
+    pub id: str,
+    pub kind: str,
+    pub pattern: Vec<str>,
+    pub ingredients: Vec<str>,
+    pub result_item: str,
+    pub result_count: u8,
+    pub experience: f32,
+    pub cooking_ticks: u32,
+}
+
+pub fn CustomRecipeDef.own(def: CustomRecipeDef) -> CustomRecipeDef {
+    CustomRecipeDef {
+        id: own_str(def.id),
+        kind: own_str(def.kind),
+        pattern: own_str_vec(def.pattern.view_of()),
+        ingredients: own_str_vec(def.ingredients.view_of()),
+        result_item: own_str(def.result_item),
+        result_count: def.result_count,
+        experience: def.experience,
+        cooking_ticks: def.cooking_ticks,
+    }
+}
+
+/// Custom block definition rendered via Polymer-style vanilla backing states/displays.
+@derive(Show)
+pub struct CustomBlockDef {
+    pub id: str,
+    pub display_name: str,
+    pub hardness: f32,
+    pub blast_resistance: f32,
+    pub required_tool: str,
+    pub light_level: u8,
+    pub sound_group: str,
+    pub loot_item: str,
+    pub backing_kind: str,
+    pub backing_vanilla_block: str,
+    pub display_model: str,
+    pub tick_interval: u32,
+}
+
+pub fn CustomBlockDef.new(id: str, display_name: str) -> CustomBlockDef {
+    CustomBlockDef {
+        id: own_str(id),
+        display_name: own_str(display_name),
+        hardness: 1.5f32,
+        blast_resistance: 6.0f32,
+        required_tool: own_str("pickaxe"),
+        light_level: 0u8,
+        sound_group: own_str("stone"),
+        loot_item: own_str(id),
+        backing_kind: own_str("note_block"),
+        backing_vanilla_block: "",
+        display_model: "",
+        tick_interval: 0u32,
+    }
+}
+
+pub fn CustomBlockDef.own(def: CustomBlockDef) -> CustomBlockDef {
+    CustomBlockDef {
+        id: own_str(def.id),
+        display_name: own_str(def.display_name),
+        hardness: def.hardness,
+        blast_resistance: def.blast_resistance,
+        required_tool: own_str(def.required_tool),
+        light_level: def.light_level,
+        sound_group: own_str(def.sound_group),
+        loot_item: own_str(def.loot_item),
+        backing_kind: own_str(def.backing_kind),
+        backing_vanilla_block: own_str(def.backing_vanilla_block),
+        display_model: own_str(def.display_model),
+        tick_interval: def.tick_interval,
+    }
+}
+
+/// Custom entity definition mapped onto a vanilla entity type with custom AI/stats/display.
+@derive(Show)
+pub struct CustomEntityDef {
+    pub id: str,
+    pub display_name: str,
+    pub base_vanilla_entity: str,
+    pub max_health: f32,
+    pub movement_speed: f32,
+    pub attack_damage: f32,
+    pub ai_profile: str,
+    pub loot_item: str,
+    pub scale: f32,
+    pub glowing: bool,
+    pub display_model: str,
+}
+
+pub fn CustomEntityDef.new(
+    id: str,
+    display_name: str,
+    base_vanilla_entity: str,
+) -> CustomEntityDef {
+    CustomEntityDef {
+        id: own_str(id),
+        display_name: own_str(display_name),
+        base_vanilla_entity: own_str(base_vanilla_entity),
+        max_health: 20.0f32,
+        movement_speed: 0.25f32,
+        attack_damage: 3.0f32,
+        ai_profile: own_str("hostile"),
+        loot_item: "",
+        scale: 1.0f32,
+        glowing: false,
+        display_model: "",
+    }
+}
+
+pub fn CustomEntityDef.own(def: CustomEntityDef) -> CustomEntityDef {
+    CustomEntityDef {
+        id: own_str(def.id),
+        display_name: own_str(def.display_name),
+        base_vanilla_entity: own_str(def.base_vanilla_entity),
+        max_health: def.max_health,
+        movement_speed: def.movement_speed,
+        attack_damage: def.attack_damage,
+        ai_profile: own_str(def.ai_profile),
+        loot_item: own_str(def.loot_item),
+        scale: def.scale,
+        glowing: def.glowing,
+        display_model: own_str(def.display_model),
+    }
+}
+
+/// Dynamic synced registry entry (biome, enchantment, damage_type, jukebox_song, painting_variant).
+@derive(Show)
+pub struct SyncedRegEntryDef {
+    pub registry_id: str,
+    pub entry_id: str,
+    pub snbt: str,
+}
+
+pub fn SyncedRegEntryDef.own(def: SyncedRegEntryDef) -> SyncedRegEntryDef {
+    SyncedRegEntryDef {
+        registry_id: own_str(def.registry_id),
+        entry_id: own_str(def.entry_id),
+        snbt: own_str(def.snbt),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Typed Mod Custom Payload Framing (`beichen:mod/<mod_id>`)
+// ---------------------------------------------------------------------------
+
+pub const MOD_CHANNEL_PREFIX: str = "beichen:mod/"
+pub const MOD_HANDSHAKE_CHANNEL: str = "beichen:mod/handshake"
+pub const MOD_PAYLOAD_MAGIC: u16 = 0x584Du16
+pub const MOD_PAYLOAD_VERSION: u8 = 1u8
+pub const MOD_PAYLOAD_FMT_BIN: u8 = 0u8
+pub const MOD_PAYLOAD_FMT_JSON: u8 = 1u8
+
+/// Decoded typed payload frame exchanged over `beichen:mod/<mod_id>`.
+@derive(Show)
+pub struct ModPayloadMessage {
+    pub version: u8,
+    pub format: u8,
+    pub msg_type: str,
+    pub body: Vec<u8>,
+}
+
+fn is_valid_mod_id_byte(b: u8) -> bool {
+    (b >= 'a' && b <= 'z')
+        || (b >= '0' && b <= '9')
+        || b == '_'
+        || b == '-'
+        || b == '.'
+        || b == '/'
+}
+
+/// Formats the canonical custom payload channel name for `mod_id`.
+pub fn mod_channel_name(mod_id: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(MOD_CHANNEL_PREFIX.len() + mod_id.len())
+    b.push_str(MOD_CHANNEL_PREFIX)
+    b.push_str(mod_id)
+    b.into_str_lossy()
+}
+
+/// Extracts `<mod_id>` from a valid `beichen:mod/<mod_id>` channel string.
+pub fn parse_mod_channel(channel: str) -> Option<str> {
+    if !channel.starts_with(MOD_CHANNEL_PREFIX) {
+        return .None
+    }
+    let start = MOD_CHANNEL_PREFIX.len()
+    if start >= channel.len() {
+        return .None
+    }
+    for i in start..channel.len() {
+        if !is_valid_mod_id_byte(channel.byte(i)) {
+            return .None
+        }
+    }
+    .Some(own_str(channel[start..channel.len()]))
+}
+
+/// Encodes a typed mod payload frame:
+/// `u16_be(MAGIC) || u8(VERSION) || u8(format) || u16_be(msg_type.len()) || msg_type_utf8 || u32_be(body.len()) || body`.
+pub fn encode_mod_payload(msg_type: str, format: u8, body: [u8]) -> Vec<u8> {
+    let type_len = msg_type.len()
+    let cap = 10u64 + type_len + body.len()
+    let b = std.bytes.Bytes.with_capacity(cap)
+    b.push_u16_be(MOD_PAYLOAD_MAGIC)
+    b.push_byte(MOD_PAYLOAD_VERSION)
+    b.push_byte(format)
+    b.push_u16_be(type_len.to_u16())
+    b.push_str(msg_type)
+    b.push_u32_be(body.len().to_u32())
+    if !body.is_empty() {
+        b.push_bytes(body)
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Convenience helper for JSON-encoded mod payload frames (`MOD_PAYLOAD_FMT_JSON`).
+pub fn encode_mod_json_payload(msg_type: str, json_body: str) -> Vec<u8> {
+    let raw = std.bytes.of_str(json_body)
+    encode_mod_payload(msg_type, MOD_PAYLOAD_FMT_JSON, raw.view_of())
+}
+
+fn read_u16_be_slice(raw: [u8], off: u64) -> u16 {
+    (raw[off].to_u16() << 8u16) | raw[off + 1u64].to_u16()
+}
+
+fn read_u32_be_slice(raw: [u8], off: u64) -> u32 {
+    (raw[off].to_u32() << 24u32)
+        | (raw[off + 1u64].to_u32() << 16u32)
+        | (raw[off + 2u64].to_u32() << 8u32)
+        | raw[off + 3u64].to_u32()
+}
+
+/// Decodes and strictly validates a framed mod payload message.
+pub fn decode_mod_payload(raw: [u8]) -> Option<ModPayloadMessage> {
+    if raw.len() < 10u64 {
+        return .None
+    }
+    let magic = read_u16_be_slice(raw, 0u64)
+    if magic != MOD_PAYLOAD_MAGIC {
+        return .None
+    }
+    let version = raw[2u64]
+    if version != MOD_PAYLOAD_VERSION {
+        return .None
+    }
+    let format = raw[3u64]
+    if format != MOD_PAYLOAD_FMT_BIN && format != MOD_PAYLOAD_FMT_JSON {
+        return .None
+    }
+    let type_len = read_u16_be_slice(raw, 4u64).to_u64()
+    let type_end = 6u64 + type_len
+    if type_end + 4u64 > raw.len() {
+        return .None
+    }
+    let body_len = read_u32_be_slice(raw, type_end).to_u64()
+    let body_start = type_end + 4u64
+    if body_start + body_len != raw.len() {
+        return .None
+    }
+    let type_bytes = own_bytes(raw[6u64..type_end])
+    let msg_type = std.text.from_utf8(type_bytes) catch {
+        Malformed { .. } => return .None,
+    }
+    let body = own_bytes(raw[body_start..raw.len()])
+    .Some(ModPayloadMessage {
+        version,
+        format,
+        msg_type: own_str(msg_type),
+        body,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// `HotPluginContext` Modding SDK helpers (all `.rodata`-safe via `own_*`)
+// ---------------------------------------------------------------------------
+
+pub fn HotPluginContext.register_custom_item(mut ctx: HotPluginContext, def: CustomItemDef) {
+    ctx.actions.push(.ModRegisterItem { def: CustomItemDef.own(def) })
+}
+
+pub fn HotPluginContext.register_custom_recipe(mut ctx: HotPluginContext, def: CustomRecipeDef) {
+    ctx.actions.push(.ModRegisterRecipe { def: CustomRecipeDef.own(def) })
+}
+
+pub fn HotPluginContext.register_custom_block(mut ctx: HotPluginContext, def: CustomBlockDef) {
+    ctx.actions.push(.ModRegisterBlock { def: CustomBlockDef.own(def) })
+}
+
+pub fn HotPluginContext.register_custom_entity(mut ctx: HotPluginContext, def: CustomEntityDef) {
+    ctx.actions.push(.ModRegisterEntity { def: CustomEntityDef.own(def) })
+}
+
+pub fn HotPluginContext.register_synced_entry(
+    mut ctx: HotPluginContext,
+    registry_id: str,
+    entry_id: str,
+    snbt: str,
+) {
+    ctx.actions.push(.ModRegisterSyncedEntry {
+        def: SyncedRegEntryDef {
+            registry_id: own_str(registry_id),
+            entry_id: own_str(entry_id),
+            snbt: own_str(snbt),
+        },
+    })
+}
+
+pub fn HotPluginContext.register_custom_biome(mut ctx: HotPluginContext, entry_id: str, snbt: str) {
+    ctx.register_synced_entry("minecraft:worldgen/biome", entry_id, snbt)
+}
+
+pub fn HotPluginContext.register_custom_enchantment(
+    mut ctx: HotPluginContext,
+    entry_id: str,
+    snbt: str,
+) {
+    ctx.register_synced_entry("minecraft:enchantment", entry_id, snbt)
+}
+
+pub fn HotPluginContext.register_custom_damage_type(
+    mut ctx: HotPluginContext,
+    entry_id: str,
+    snbt: str,
+) {
+    ctx.register_synced_entry("minecraft:damage_type", entry_id, snbt)
+}
+
+pub fn HotPluginContext.register_custom_jukebox_song(
+    mut ctx: HotPluginContext,
+    entry_id: str,
+    snbt: str,
+) {
+    ctx.register_synced_entry("minecraft:jukebox_song", entry_id, snbt)
+}
+
+pub fn HotPluginContext.register_custom_painting(
+    mut ctx: HotPluginContext,
+    entry_id: str,
+    snbt: str,
+) {
+    ctx.register_synced_entry("minecraft:painting_variant", entry_id, snbt)
+}
+
+pub fn HotPluginContext.register_mod_channel(mut ctx: HotPluginContext, channel: str) {
+    ctx.actions.push(.ModRegisterChannel { channel: own_str(channel) })
+}
+
+pub fn HotPluginContext.emit_give_custom_item(
+    mut ctx: HotPluginContext,
+    target: u64,
+    custom_item_id: str,
+    count: u8,
+) {
+    ctx.actions.push(.GiveCustomItem {
+        target,
+        custom_item_id: own_str(custom_item_id),
+        count,
+    })
+}
+
+pub fn HotPluginContext.emit_place_custom_block(
+    mut ctx: HotPluginContext,
+    world: str,
+    x: i32,
+    y: i32,
+    z: i32,
+    custom_block_id: str,
+) {
+    ctx.actions.push(.PlaceCustomBlock {
+        world: own_str(world),
+        x,
+        y,
+        z,
+        custom_block_id: own_str(custom_block_id),
+    })
+}
+
+pub fn HotPluginContext.emit_remove_custom_block(
+    mut ctx: HotPluginContext,
+    world: str,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    ctx.actions.push(.RemoveCustomBlock {
+        world: own_str(world),
+        x,
+        y,
+        z,
+    })
+}
+
+pub fn HotPluginContext.emit_spawn_custom_entity(
+    mut ctx: HotPluginContext,
+    entity_key: str,
+    custom_entity_id: str,
+    world: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+) {
+    ctx.actions.push(.SpawnCustomEntity {
+        entity_key: own_str(entity_key),
+        custom_entity_id: own_str(custom_entity_id),
+        world: own_str(world),
+        x,
+        y,
+        z,
+        yaw,
+        pitch,
+    })
+}
+
+pub fn HotPluginContext.emit_send_mod_payload(
+    mut ctx: HotPluginContext,
+    target: u64,
+    mod_id: str,
+    msg_type: str,
+    format: u8,
+    body: [u8],
+) {
+    ctx.actions.push(.SendModPayload {
+        target,
+        mod_id: own_str(mod_id),
+        msg_type: own_str(msg_type),
+        format,
+        body: own_bytes(body),
+    })
+}
+
+pub fn HotPluginContext.emit_send_mod_json(
+    mut ctx: HotPluginContext,
+    target: u64,
+    mod_id: str,
+    msg_type: str,
+    json_body: str,
+) {
+    let raw = std.bytes.of_str(json_body)
+    ctx.emit_send_mod_payload(target, mod_id, msg_type, MOD_PAYLOAD_FMT_JSON, raw.view_of())
+}
+
+pub fn HotPluginContext.emit_push_resource_pack(
+    mut ctx: HotPluginContext,
+    target: u64,
+    url: str,
+    sha1_hex: str,
+    forced: bool,
+    prompt: str,
+) {
+    ctx.actions.push(.PushResourcePack {
+        target,
+        url: own_str(url),
+        sha1_hex: own_str(sha1_hex),
+        forced,
+        prompt: own_str(prompt),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Tests
+// ---------------------------------------------------------------------------
+
+test "ModPayloadMessage binary and JSON framing roundtrip and rejection" {
+    assert mod_channel_name("bloodmagic") == "beichen:mod/bloodmagic"
+    assert parse_mod_channel("beichen:mod/bloodmagic") is .Some(id) && id == "bloodmagic"
+    assert parse_mod_channel("beichen:mod/sub/pkg-1.0_a") is .Some(id2) && id2 == "sub/pkg-1.0_a"
+    assert parse_mod_channel("beichen:mod/").is_none()
+    assert parse_mod_channel("beichen:mod/bad name").is_none()
+    assert parse_mod_channel("minecraft:brand").is_none()
+
+    let bin_body: Vec<u8> = [0x01u8, 0x02u8, 0xFFu8, 0x00u8]
+    let encoded_bin = encode_mod_payload("sync_mana", MOD_PAYLOAD_FMT_BIN, bin_body.view_of())
+    assert encoded_bin.len() == 10u64 + 9u64 + 4u64
+    let decoded_bin = decode_mod_payload(encoded_bin.view_of())
+    assert decoded_bin is .Some(msg)
+        && msg.version == MOD_PAYLOAD_VERSION
+        && msg.format == MOD_PAYLOAD_FMT_BIN
+        && msg.msg_type == "sync_mana"
+        && msg.body.len() == 4u64
+        && msg.body[2u64] == 0xFFu8
+
+    let encoded_json = encode_mod_json_payload("altar_state", "{\"charge\":99}")
+    let decoded_json = decode_mod_payload(encoded_json.view_of())
+    assert decoded_json is .Some(jmsg)
+        && jmsg.version == MOD_PAYLOAD_VERSION
+        && jmsg.format == MOD_PAYLOAD_FMT_JSON
+        && jmsg.msg_type == "altar_state"
+        && jmsg.body.len() == 13u64
+
+    // Reject truncated, wrong magic, wrong version, wrong format, trailing byte
+    assert decode_mod_payload(encoded_bin.slice(0u64, 5u64).view_of()).is_none()
+    let bad_magic = own_bytes(encoded_bin.view_of())
+    bad_magic.items[0u64] = 0x00u8
+    assert decode_mod_payload(bad_magic.view_of()).is_none()
+
+    let bad_ver = own_bytes(encoded_bin.view_of())
+    bad_ver.items[2u64] = 99u8
+    assert decode_mod_payload(bad_ver.view_of()).is_none()
+
+    let bad_fmt = own_bytes(encoded_bin.view_of())
+    bad_fmt.items[3u64] = 9u8
+    assert decode_mod_payload(bad_fmt.view_of()).is_none()
+
+    let trailing = own_bytes(encoded_bin.view_of())
+    trailing.push(0x42u8)
+    assert decode_mod_payload(trailing.view_of()).is_none()
+}
+
+test "Mod SDK defs and HotPluginContext registration and emit helpers" {
+    let item = CustomItemDef.new("example:blood_blade", "minecraft:netherite_sword", "Blood Blade")
+    item.lore.push(own_str("Forged in pure Blood"))
+    item.item_model = own_str("example:blood_blade")
+    item.custom_model_data = 1001
+    item.max_stack_size = 1u8
+    item.max_damage = 2031u16
+    item.attack_damage = 9.0f32
+    item.attack_speed = -2.4f32
+    item.mining_speed = 1.0f32
+    item.tool_tier = own_str("netherite")
+    item.enchantment_glint = true
+
+    let recipe = CustomRecipeDef {
+        id: own_str("example:blood_blade_craft"),
+        kind: own_str("shaped"),
+        pattern: [own_str("R"), own_str("R"), own_str("S")],
+        ingredients: [own_str("R=minecraft:redstone"), own_str("S=minecraft:stick")],
+        result_item: own_str("example:blood_blade"),
+        result_count: 1u8,
+        experience: 0.0f32,
+        cooking_ticks: 0u32,
+    }
+
+    let block = CustomBlockDef.new("example:blood_altar", "Blood Altar")
+    block.light_level = 7u8
+    block.tick_interval = 20u32
+    block.display_model = own_str("example:block/blood_altar")
+
+    let entity = CustomEntityDef.new("example:blood_sentinel", "Blood Sentinel", "minecraft:iron_golem")
+    entity.max_health = 150.0f32
+    entity.ai_profile = own_str("guardian")
+    entity.glowing = true
+
+    let ctx = HotPluginContext.new("example_mod")
+    ctx.register_custom_item(item)
+    ctx.register_custom_recipe(recipe)
+    ctx.register_custom_block(block)
+    ctx.register_custom_entity(entity)
+    ctx.register_custom_biome("example:crimson_vale", "{has_precipitation:1b}")
+    ctx.register_custom_enchantment("example:life_leech", "{max_level:3}")
+    ctx.register_custom_damage_type("example:blood_drain", "{message_id:\"blood_drain\"}")
+    ctx.register_custom_jukebox_song("example:crimson_theme", "{length_in_seconds:60.0f}")
+    ctx.register_custom_painting("example:altar_mural", "{width:2,height:2}")
+    ctx.register_mod_channel(mod_channel_name("example"))
+    ctx.emit_give_custom_item(1u64, "example:blood_blade", 1u8)
+    ctx.emit_place_custom_block("world", 10, 64, 10, "example:blood_altar")
+    ctx.emit_remove_custom_block("world", 10, 64, 10)
+    ctx.emit_spawn_custom_entity("sentinel:1", "example:blood_sentinel", "world", 10.5, 64.0, 12.5, 0.0f32, 0.0f32)
+    let raw_msg: Vec<u8> = [1u8, 2u8]
+    ctx.emit_send_mod_payload(1u64, "example", "ping", MOD_PAYLOAD_FMT_BIN, raw_msg.view_of())
+    ctx.emit_send_mod_json(1u64, "example", "state", "{\"ok\":true}")
+    ctx.emit_push_resource_pack(1u64, "https://example.invalid/pack.zip", "0123456789abcdef0123456789abcdef01234567", true, "Required pack")
+
+    assert ctx.actions.len() == 17u64
+    ctx.prepare_event(HOT_EVENT_MOD_FROZEN, 1u64, 1u64)
+    assert ctx.actions.is_empty()
+}

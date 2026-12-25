@@ -1,0 +1,219 @@
+namespace xb_math
+
+test "block_pos pack/unpack roundtrip including negatives and extremes" {
+    let cases = [
+        BlockPos.ZERO,
+        BlockPos.new(1, 64, 1),
+        BlockPos.new(-1, -64, -1),
+        BlockPos.new(33554431, 2047, 33554431),
+        BlockPos.new(-33554432, -2048, -33554432),
+        BlockPos.new(-123456, 319, 654321),
+    ]
+    for i in 0..cases.len() {
+        let p = cases[i]
+        let packed = p.pack_long()
+        let back = BlockPos.unpack_long(packed)
+        assert back == p
+    }
+    let p = BlockPos.new(-17, -1, 33)
+    assert p.chunk_pos() == ChunkPos.new(-2, 2)
+    assert p.section_y() == -1
+    assert p.section_pos() == SectionPos.new(-2, -1, 2)
+    assert p.offset_dir(Direction.North, 3) == BlockPos.new(-17, -1, 30)
+    assert BlockPos.new(1, 2, 3).manhattan_dist(BlockPos.new(-2, 6, 3)) == 7
+    assert BlockPos.new(1, 2, 3).dist_sq(BlockPos.new(-2, 6, 3)) == 25
+}
+
+test "chunk_pos and section_pos pack/unpack and region coords" {
+    let c = ChunkPos.new(-33, 65)
+    assert ChunkPos.unpack_long(c.pack_long()) == c
+    assert c.min_block_x() == -528
+    assert c.min_block_z() == 1040
+    assert c.region_x() == -2
+    assert c.region_z() == 2
+    assert c.local_x() == 31
+    assert c.local_z() == 1
+
+    let extremes = [
+        SectionPos.new(0, 0, 0),
+        SectionPos.new(-1, -1, -1),
+        SectionPos.new(2097151, 524287, -2097152),
+        SectionPos.new(-2097152, -524288, 2097151),
+    ]
+    for i in 0..extremes.len() {
+        let s = extremes[i]
+        assert SectionPos.unpack_long(s.pack_long()) == s
+    }
+    let s = SectionPos.from_block(BlockPos.new(-1, 16, 31))
+    assert s == SectionPos.new(-1, 1, 1)
+    assert s.center() == BlockPos.new(-8, 24, 24)
+}
+
+test "direction steps opposite and indices" {
+    for idx in 0u8..6u8 {
+        let .Some(d) = Direction.from_index(idx) else { assert false; return }
+        assert d.index() == idx
+        assert d.opposite().opposite() == d
+        assert d.step_x() + d.opposite().step_x() == 0
+        assert d.step_y() + d.opposite().step_y() == 0
+        assert d.step_z() + d.opposite().step_z() == 0
+    }
+    assert Direction.from_index(6u8).is_none()
+}
+
+test "vec3 and aabb geometry and clipping" {
+    let a = Vec3.new(1.0, 2.0, 3.0)
+    let b = Vec3.new(4.0, -2.0, 0.0)
+    let sum = a.add(b)
+    assert sum.x == 5.0 && sum.y == 0.0 && sum.z == 3.0
+    assert a.dot(b) == 0.0
+    let c = Vec3.new(1.0, 0.0, 0.0).cross(Vec3.new(0.0, 1.0, 0.0))
+    assert c.x == 0.0 && c.y == 0.0 && c.z == 1.0
+    assert Vec3.new(3.0, 4.0, 0.0).length() == 5.0
+    assert Vec3.new(0.0, 0.0, 0.0).normalize().length_sq() == 0.0
+    assert Vec3.new(1.0, 2.0, 3.0).dist_sq(Vec3.new(4.0, 6.0, 3.0)) == 25.0
+
+    let u = Aabb.UNIT
+    assert u.size() == 1.0
+    assert u.contains(0.0, 0.0, 0.0)
+    assert !u.contains(1.0, 0.5, 0.5)
+    assert u.intersects(u.move_by(0.5, 0.5, 0.5))
+    assert !u.intersects(u.move_by(1.0, 0.0, 0.0))
+    assert u.distance_to_sqr(Vec3.new(0.5, 0.5, 0.5)) == 0.0
+    assert u.distance_to_sqr(Vec3.new(4.0, 0.5, 0.5)) == 9.0
+
+    let inf = u.inflate(1.0, 2.0, 3.0)
+    assert inf.min_x == -1.0 && inf.max_z == 4.0
+    assert Aabb.from_block(BlockPos.new(2, 3, 4)).min_x == 2.0
+    assert Aabb.from_block(BlockPos.new(2, 3, 4)).max_y == 4.0
+}
+
+test "mth floor ceil clamp lerp wrap_degrees and sin table" {
+    assert floor_f64(1.9) == 1
+    assert floor_f64(-0.1) == -1
+    assert floor_f64(-2.0) == -2
+    assert floor_f64(-1.0e20) == std.i32.MIN
+    assert floor_f32(-1.1f32) == -2
+    assert floor_f32(2.9f32) == 2
+    assert ceil_f64(1.1) == 2
+    assert ceil_f64(-1.1) == -1
+    assert ceil_f64(1.0e20) == std.i32.MAX
+
+    assert clamp_i32(5, 0, 3) == 3
+    assert clamp_i64(-5, 0, 10) == 0
+    assert clamp_finite_f32(std.f32.NAN, 2.0f32, 8.0f32) == 2.0f32
+    assert clamp_finite_f64(std.f64.INFINITY, 0.0, 1.0) == 1.0
+
+    assert lerp(0.25, 10.0, 20.0) == 12.5
+    assert lerp_f32(0.5f32, 2.0f32, 6.0f32) == 4.0f32
+    assert inverse_lerp(12.5, 10.0, 20.0) == 0.25
+    assert clamped_lerp(10.0, 20.0, -1.0) == 10.0
+    assert clamped_lerp(10.0, 20.0, 2.0) == 20.0
+    assert clamped_lerp(10.0, 20.0, 0.5) == 15.0
+
+    assert (wrap_degrees_f32(270.0f32) + 90.0f32).abs() < 1.0e-4f32
+    assert (wrap_degrees_f32(-270.0f32) - 90.0f32).abs() < 1.0e-4f32
+    assert (wrap_degrees_f64(270.0) + 90.0).abs() < 1.0e-9
+    assert (wrap_degrees_f64(-270.0) - 90.0).abs() < 1.0e-9
+
+    // Exact MC 65536-entry Mth.SIN FNV-1a digest and sample points
+    let tbl = SinTable.build()
+    let hash: u64 = 0xcbf29ce484222325
+    for i in 0..SIN_TABLE_LEN {
+        let bits = std.f32.to_bits(tbl.entries[i])
+        for sh in 0u32..4u32 {
+            let b = ((bits >> (sh * 8u32)) & 0xFFu32).to_u64()
+            hash = (hash ^ b).wrapping_mul(0x0100000001b3)
+        }
+    }
+    assert hash == 0x115b15b6ad9d2006
+    assert std.f32.to_bits(sin(0.0)) == 0x00000000u32
+    assert std.f32.to_bits(cos(0.0)) == 0x3f800000u32
+    assert std.f32.to_bits(tbl.sin(1.0)) == 0x3f57695cu32
+    assert std.f32.to_bits(tbl.cos(1.0)) == 0x3f0a5341u32
+    assert std.f32.to_bits(tbl.sin(-1.0)) == 0xbf57695cu32
+    assert std.f32.to_bits(tbl.cos(-1.0)) == 0x3f0a4df7u32
+    assert std.f32.to_bits(tbl.sin(123.456)) == 0xbf4dcbe3u32
+    assert std.f32.to_bits(tbl.cos(123.456)) == 0xbf18432au32
+    // MC 26.4 float overload zeros entry 32768 (pi step)
+    assert std.f32.to_bits(sin_f32(std.f32.PI)) == 0u32
+    assert (fast_inv_sqrt(4.0) - 0.5).abs() < 1.0e-3
+}
+
+test "palette bit-packing roundtrip for all bit widths 1..=15" {
+    let count: u64 = 197
+    let src = Vec.with_capacity<u32>(count)
+    let packed = Vec.with_capacity<u64>(count)
+    let dst = Vec.with_capacity<u32>(count)
+    for _ in 0..count {
+        src.push(0u32)
+        packed.push(0u64)
+        dst.push(0u32)
+    }
+
+    for bits in 1u32..=15u32 {
+        let mask = (1u32 << bits) - 1u32
+        let src_s = src.items.slice_mut(0, count)
+        for i in 0..count {
+            src_s[i] = ((i.to_u32().wrapping_mul(2654435761u32)) ^ (bits.wrapping_mul(17u32))) & mask
+        }
+        let expected_words = packed_u64_len(bits, count)
+        let pmut = packed.items.slice_mut(0, expected_words)
+        let got_words = pack_u64_array(bits, src.view_of(), mut pmut)
+        assert got_words == expected_words
+        let dmut = dst.items.slice_mut(0, count)
+        let got_entries = unpack_u64_array(bits, packed.items.slice(0, expected_words), count, mut dmut)
+        assert got_entries == count
+        for i in 0..count {
+            assert dst[i] == src[i]
+            assert get_packed_u64(bits, packed.items.slice(0, expected_words), i) == src[i]
+        }
+        let pmut2 = packed.items.slice_mut(0, expected_words)
+        set_packed_u64(bits, mut pmut2, 13, mask)
+        assert get_packed_u64(bits, packed.items.slice(0, expected_words), 13) == mask
+    }
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_palette_roundtrip(bits: u32, src: [u32], mut packed: [u64], mut dst: [u32]) -> u32 {
+    let words = pack_u64_array(bits, src, mut packed)
+    let n = unpack_u64_array(bits, packed, src.len(), mut dst)
+    dst[n - 1] ^ words.to_u32()
+}
+
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+priv fn guarded_aabb_checks(obs: Aabb, mov: Aabb) -> f64 {
+    let hit = obs.intersects(mov)
+    let cx = obs.clip_x(mov, 1.5)
+    let cy = obs.clip_y(mov, -2.0)
+    let cz = obs.clip_z(mov, 0.75)
+    let bonus = if hit { 1.0 } else { 0.0 }
+    cx + cy + cz + bonus
+}
+
+test "zero-alloc budgets on palette bit-packing and aabb clipping" {
+    let count: u64 = 64
+    let src = Vec.with_capacity<u32>(count)
+    let packed = Vec.with_capacity<u64>(count)
+    let dst = Vec.with_capacity<u32>(count)
+    for i in 0..count {
+        src.push((i.to_u32() * 3u32) & 15u32)
+        packed.push(0u64)
+        dst.push(0u32)
+    }
+    let words = packed_u64_len(4u32, count)
+    let pmut = packed.items.slice_mut(0, words)
+    let dmut = dst.items.slice_mut(0, count)
+    let _ = guarded_palette_roundtrip(4u32, src.view_of(), mut pmut, mut dmut)
+    for i in 0..count {
+        assert dst[i] == src[i]
+    }
+
+    let obs = Aabb.UNIT
+    let mov = Aabb.new(-0.8, 0.2, 0.2, -0.2, 0.8, 0.8)
+    assert (obs.clip_x(mov, 1.0) - 0.2).abs() < 1.0e-12
+    assert (obs.clip_x(mov.move_by(2.0, 0.0, 0.0), -1.0) + 0.2).abs() < 1.0e-12
+    assert (obs.clip_y(Aabb.new(0.2, 1.5, 0.2, 0.8, 2.5, 0.8), -2.0) + 0.5).abs() < 1.0e-12
+    assert (obs.clip_z(Aabb.new(0.2, 0.2, -1.5, 0.8, 0.8, -0.5), 2.0) - 0.5).abs() < 1.0e-12
+    let _ = guarded_aabb_checks(obs, mov)
+}

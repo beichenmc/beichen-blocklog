@@ -1,0 +1,282 @@
+/// Core capability-scoped plugin API for XBeichen (血染北辰).
+///
+/// Plugins depend on `xb_api` with `caps: []` — they cannot access `std.sys.Fs`,
+/// `std.sys.Net`, `std.sys.Process`, `std.sys.Env`, or `std.Unsafe`. All world,
+/// player, scheduler, scoreboard, and storage access goes exclusively through
+/// these narrow services (Tier A) or `HotPluginContext` actions (Tier B).
+namespace xb_api
+
+/// Allocates a fresh host-heap-owned copy of `s` so strings stored in `HotPluginContext`
+/// never reference a dynamically loaded `.so`'s `.rodata` segment after `dlclose`.
+pub fn own_str(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b.into_str_lossy()
+}
+
+/// Allocates a fresh host-heap-owned copy of `data` so byte payloads stored in
+/// `HotPluginContext` or emitted in `PluginAction` never borrow `.so` static memory.
+pub fn own_bytes(data: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(data.len())
+    if !data.is_empty() {
+        out.push_bytes(data)
+    }
+    out
+}
+
+/// Allocates a fresh host-heap-owned `Vec<str>` copy so string slices stored in
+/// `HotPluginContext` or emitted in `PluginAction` never borrow `.so` static memory.
+pub fn own_str_vec(items: [str]) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(items.len())
+    for i in 0..items.len() {
+        out.push(own_str(items[i]))
+    }
+    out
+}
+
+/// Stable player handle (matches connection raw ID).
+@derive(Copy, Eq, Ord, Hash, Show)
+pub struct PlayerId {
+    pub raw: u64,
+}
+
+/// Read-only snapshot of an online Play-phase player.
+@derive(Show)
+pub struct PlayerSnapshot {
+    pub id: PlayerId,
+    pub entity_id: i32,
+    pub name: str,
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub yaw: f32,
+    pub pitch: f32,
+    pub on_ground: bool,
+}
+
+/// Plugin decision returned from cancellable event hooks.
+@derive(Eq, Show)
+pub enum EventDecision {
+    Allow
+    Cancel { reason: Option<str> }
+    ModifyChat { message: str }
+}
+
+/// Scheduled callback descriptor passed to plugins when a timer fires.
+@derive(Show)
+pub struct ScheduledTask {
+    pub task_id: u64,
+    pub due_tick: u64,
+    pub tag: str,
+}
+
+/// Deferred side-effect emitted by a Tier-B hot-reload plugin (or recorded in tests)
+/// and applied safely by the host in the write phase.
+@derive(Show)
+pub enum PluginAction {
+    Broadcast { text: str }
+    SendMessage { target: u64, text: str }
+    SetBlock { x: i32, y: i32, z: i32, state_id: u32 }
+    SetScore { objective: str, player: str, value: i64 }
+    AddScore { objective: str, player: str, delta: i64 }
+    Kick { target: u64, reason: str }
+    ScheduleAfter { delay_ticks: u64, tag: str }
+    Teleport { target: u64, x: f64, y: f64, z: f64, yaw: f32, pitch: f32 }
+    SetGamemode { target: u64, gamemode: u8 }
+    SetHealth { target: u64, health: f32, food: i32 }
+    GiveItem { target: u64, item_name: str, count: u8 }
+    ClearInventory { target: u64 }
+    RestoreInventory { target: u64, serialized: str }
+    SetWorldBorder { size: f64, center_x: f64, center_z: f64, lerp_ticks: u64 }
+    SendActionBar { target: u64, text: str }
+    SendTitle { target: u64, title: str, subtitle: str }
+    SendPluginMessage { target: u64, channel: str, payload: Vec<u8> }
+    SetVanished { target: u64, vanished: bool, see_level: u8 }
+    RunConsoleCommand { command: str }
+    SetPermissionNode { subject: str, node: str, allowed: bool }
+    SetPlayerMeta { target_name: str, prefix: str, suffix: str }
+    SetChatColor { target_name: str, color_code: str }
+    MountSeat { target: u64, x: f64, y: f64, z: f64, pose: u8 }
+    DismountSeat { target: u64 }
+    LogTelemetry { stream: str, json_line: str }
+    // Host-persisted plugin config/data KV store (strictly additive)
+    SavePluginData { plugin_name: str, key: str, value: str }
+    DeletePluginData { plugin_name: str, key: str }
+    // Chest-GUI / Menu actions
+    OpenChestMenu { target: u64, menu_id: str, title: str, rows: u8 }
+    SetMenuSlot { target: u64, menu_id: str, slot: u8, item_name: str, count: u8, display_name: str, lore: str }
+    CloseMenu { target: u64 }
+    // HUD display actions
+    SetTabHeaderFooter { target: u64, header: str, footer: str }
+    SetBossBar { target: u64, bar_id: str, title: str, progress: f32, color: u8, style: u8 }
+    RemoveBossBar { target: u64, bar_id: str }
+    SetSidebarLines { target: u64, title: str, lines: Vec<str> }
+    SetTeamMeta { team_name: str, display_name: str, prefix: str, suffix: str, color: u8, nametag_vis: u8, members: Vec<str> }
+    // Display/NPC entity actions
+    SpawnDisplayEntity {
+        entity_key: str,
+        entity_kind: str,
+        world: str,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        pitch: f32,
+        text: str,
+        scale: f32,
+        billboard: u8,
+        glowing: bool,
+    }
+    UpdateDisplayEntity {
+        entity_key: str,
+        x: f64,
+        y: f64,
+        z: f64,
+        yaw: f32,
+        pitch: f32,
+        text: str,
+        scale: f32,
+        billboard: u8,
+        glowing: bool,
+    }
+    RemoveDisplayEntity { entity_key: str }
+    // World management actions
+    CreateWorld { name: str, env: str, generator: str, seed: i64 }
+    UnloadWorld { name: str }
+    SetWorldGamerule { world: str, rule: str, value: str }
+    SetWorldTimeWeather { world: str, day_time: i64, weather: str, duration_ticks: i32 }
+    TeleportWorld { target: u64, world: str, x: f64, y: f64, z: f64, yaw: f32, pitch: f32 }
+    // Allowlisted host HTTP egress action
+    HttpPostJson { tag: str, url: str, json_body: str, auth_header: str }
+    // Death-loot suppression & atomic container transfer (strictly additive)
+    SuppressDeathDrops { target: u64 }
+    PlaceContainerLoot { world: str, x: i32, y: i32, z: i32, items_spec: str }
+    TransferPlayerDeathLoot { target: u64, x: i32, y: i32, z: i32 }
+    // Per-viewer PlayerInfo / profile masking (strictly additive)
+    SetViewerProfileMask {
+        viewer: u64,
+        target_uuid: str,
+        display_name: str,
+        skin_value: str,
+        skin_signature: str,
+    }
+    ClearViewerProfileMask { viewer: u64, target_uuid: str }
+    // Plugin-callable structure placement & physical region regen (strictly additive)
+    PlaceStructure {
+        world: str,
+        structure_id: str,
+        x: i32,
+        y: i32,
+        z: i32,
+        rotation: str,
+    }
+    RegenRegion {
+        world: str,
+        x1: i32,
+        y1: i32,
+        z1: i32,
+        x2: i32,
+        y2: i32,
+        z2: i32,
+        seed_or_fill: str,
+    }
+    // Pure-Blood Modding SDK declarative registration & runtime actions (strictly additive)
+    ModRegisterItem { def: CustomItemDef }
+    ModRegisterRecipe { def: CustomRecipeDef }
+    ModRegisterBlock { def: CustomBlockDef }
+    ModRegisterEntity { def: CustomEntityDef }
+    ModRegisterSyncedEntry { def: SyncedRegEntryDef }
+    ModRegisterChannel { channel: str }
+    GiveCustomItem { target: u64, custom_item_id: str, count: u8 }
+    PlaceCustomBlock { world: str, x: i32, y: i32, z: i32, custom_block_id: str }
+    RemoveCustomBlock { world: str, x: i32, y: i32, z: i32 }
+    SpawnCustomEntity { entity_key: str, custom_entity_id: str, world: str, x: f64, y: f64, z: f64, yaw: f32, pitch: f32 }
+    SendModPayload { target: u64, mod_id: str, msg_type: str, format: u8, body: Vec<u8> }
+    PushResourcePack { target: u64, url: str, sha1_hex: str, forced: bool, prompt: str }
+}
+
+// ---------------------------------------------------------------------------
+// Narrow Tier-A capability services (zero host OS access!)
+// ---------------------------------------------------------------------------
+
+/// Read-only view of world state and tick clock.
+pub service WorldView {
+    fn current_tick() -> u64;
+    fn chunk_count() -> u64;
+    fn get_block(x: i32, y: i32, z: i32) -> u32;
+}
+
+/// Controlled world mutation capability (diff-tracked by the host).
+pub service WorldMut {
+    fn set_block(x: i32, y: i32, z: i32, state_id: u32) -> bool;
+}
+
+/// Player query & messaging capability.
+pub service PlayersApi {
+    fn player_count() -> u64;
+    fn player_names() -> Vec<str>;
+    fn find_player(name: str) -> Option<PlayerSnapshot>;
+    fn send_message(player_id: u64, msg: str);
+    fn broadcast(msg: str);
+    fn kick_player(player_id: u64, reason: str);
+}
+
+/// Per-tick cooperative task scheduling (virtual-time compatible in DST!).
+pub service SchedulerApi {
+    fn schedule_after(delay_ticks: u64, tag: str) -> u64;
+    fn cancel_task(task_id: u64) -> bool;
+}
+
+/// In-memory objective scoreboard service.
+pub service ScoreboardApi {
+    fn set_score(objective: str, player: str, value: i64);
+    fn get_score(objective: str, player: str) -> Option<i64>;
+    fn add_score(objective: str, player: str, delta: i64) -> i64;
+    fn clear_objective(objective: str);
+}
+
+/// Scoped in-memory KV storage for plugins (never touches host filesystem!).
+pub service PluginStorage {
+    fn get(key: str) -> Option<str>;
+    fn set(key: str, value: str);
+    fn delete(key: str) -> bool;
+}
+
+/// Read-only permission and metadata query capability for plugins.
+pub service PermsApi {
+    fn has_permission(subject: str, node: str) -> bool;
+    fn get_prefix(subject: str) -> str;
+    fn get_suffix(subject: str) -> str;
+}
+
+// ---------------------------------------------------------------------------
+// Stage 0 compatibility types (kept so Stage 0 spikes remain green)
+// ---------------------------------------------------------------------------
+
+/// Shared live game state used by Stage 0B hot-reload spike.
+pub struct ArenaState {
+    pub tick: u64,
+    pub score: i64,
+    pub bonus_events: Vec<u64>,
+}
+
+pub fn ArenaState.new(initial_score: i64) -> ArenaState {
+    ArenaState {
+        tick: 0,
+        score: initial_score,
+        bonus_events: Vec.with_capacity(16),
+    }
+}
+
+/// Legacy Stage 0B WorldApi kept for backwards compatibility with `spikes/`.
+pub service WorldApi {
+    fn player_count() -> u64;
+    fn broadcast(msg: str);
+}
+
+pub layer WorldApi.Recording(log: std.sync.Shared<std.sync.Mutex<Vec<str>>>, count: u64): WorldApi {
+    fn player_count() -> u64 { count }
+    fn broadcast(msg: str) {
+        std.sync.Shared.with_mutex(log) { mut v => v.push(msg.clone()) }
+    }
+}

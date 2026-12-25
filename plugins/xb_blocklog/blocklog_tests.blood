@@ -1,0 +1,421 @@
+namespace xb_blocklog
+
+priv fn fire_block(
+    mut ctx: xb_api.HotPluginContext,
+    event_kind: u32,
+    tick: u64,
+    actor_name: str,
+    x: i32,
+    y: i32,
+    z: i32,
+    state_id: u32,
+    detail: str,
+) -> i32 {
+    ctx.prepare_event(event_kind, tick, 2u64)
+    ctx.actor_id = 1u64
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.block_x = x
+    ctx.block_y = y
+    ctx.block_z = z
+    ctx.block_state_id = state_id
+    ctx.text_arg = xb_api.own_str(detail)
+    handle_event(mut ctx)
+}
+
+priv fn fire_cmd(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    actor_id: u64,
+    actor_name: str,
+    op_level: u8,
+    px: f64,
+    py: f64,
+    pz: f64,
+    cmd: str,
+) -> i32 {
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, tick, 2u64)
+    ctx.actor_id = actor_id
+    ctx.actor_name = xb_api.own_str(actor_name)
+    ctx.actor_op_level = op_level
+    ctx.pos_x = px
+    ctx.pos_y = py
+    ctx.pos_z = pz
+    ctx.text_arg = xb_api.own_str(cmd)
+    handle_event(mut ctx)
+}
+
+test "abi_version matches HOT_ABI_VERSION" {
+    assert abi_version() == xb_api.HOT_ABI_VERSION
+}
+
+test "block break and place logging with chunk bucket index and escaping" {
+    let ctx = xb_api.HotPluginContext.new("xb_blocklog")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert fire_block(mut ctx, xb_api.HOT_EVENT_BLOCK_BREAK, 10u64, "Alice", 16, 64, -1, 42u32, "iron|pick\nfast") == xb_api.HOT_RET_ALLOW
+    assert fire_block(mut ctx, xb_api.HOT_EVENT_BLOCK_PLACE, 20u64, "Bob", 17, 64, -1, 99u32, "stone\\brick") == xb_api.HOT_RET_ALLOW
+
+    assert entry_count(ctx) == 2u64
+    // Chunk (1, -1) holds both (16, 64, -1) and (17, 64, -1).
+    assert chunk_bucket_count(ctx) == 1u64
+    assert ctx.lists.get_view("chunk:1,-1") is .Some(bucket) && bucket.len() == 2u64
+
+    let raw = ctx.lists.get_view("log_entries")
+    assert raw is .Some(entries) && entries.len() == 2u64
+    if raw is .Some(entries) {
+        let e0 = decode_entry(entries[0])
+        assert e0 is .Some(d) && d.id == 1u64 && d.action == ACTION_BREAK && d.actor == "Alice"
+            && d.old_state == 42u32 && d.new_state == 0u32 && d.detail == "iron|pick\nfast" && !d.rolled_back
+        let e1 = decode_entry(entries[1])
+        assert e1 is .Some(d) && d.id == 2u64 && d.action == ACTION_PLACE && d.actor == "Bob"
+            && d.old_state == 0u32 && d.new_state == 99u32 && d.detail == "stone\\brick" && !d.rolled_back
+    }
+}
+
+test "inspector mode cancels interact and returns full block history" {
+    let ctx = xb_api.HotPluginContext.new("xb_blocklog")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert fire_block(mut ctx, xb_api.HOT_EVENT_BLOCK_PLACE, 10u64, "Alice", 5, 70, 5, 11u32, "oak") == xb_api.HOT_RET_ALLOW
+    assert fire_block(mut ctx, xb_api.HOT_EVENT_BLOCK_BREAK, 30u64, "Bob", 5, 70, 5, 11u32, "axe") == xb_api.HOT_RET_ALLOW
+    assert fire_block(mut ctx, xb_api.HOT_EVENT_BLOCK_PLACE, 50u64, "Alice", 9, 70, 9, 22u32, "other") == xb_api.HOT_RET_ALLOW
+
+    // Enable inspector for Staff
+    assert fire_cmd(mut ctx, 60u64, 9u64, "Staff", 2u8, 0.0, 64.0, 0.0, "/co inspect") == xb_api.HOT_RET_CANCEL
+    assert is_inspecting(ctx, "staff")
+    assert ctx.reply_text.contains("enabled")
+
+    // Interacting at (5, 70, 5) cancels normal action and returns only the 2 matching entries newest-first.
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_INTERACT, 70u64, 2u64)
+    ctx.actor_id = 9u64
+    ctx.actor_name = xb_api.own_str("Staff")
+    ctx.block_x = 5
+    ctx.block_y = 70
+    ctx.block_z = 5
+    assert handle_event(mut ctx) == xb_api.HOT_RET_CANCEL
+    assert ctx.cancel_event
+    assert ctx.cancel_reason == "inspector"
+    assert ctx.reply_text.contains("2 match(es)")
+    assert ctx.reply_text.contains("Bob")
+    assert ctx.reply_text.contains("Alice")
+    assert !ctx.reply_text.contains("other")
+    // Inspection click itself was not logged.
+    assert entry_count(ctx) == 3u64
+
+    // Disable inspector and verify normal interact is logged and allowed.
+    assert fire_cmd(mut ctx, 80u64, 9u64, "Staff", 2u8, 0.0, 64.0, 0.0, "/co i") == xb_api.HOT_RET_CANCEL
+    assert !is_inspecting(ctx, "staff")
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_INTERACT, 90u64, 2u64)
+    ctx.actor_id = 9u64
+    ctx.actor_name = xb_api.own_str("Staff")
+    ctx.block_x = 5
+    ctx.block_y = 70
+    ctx.block_z = 5
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+    assert !ctx.cancel_event
+    assert entry_count(ctx) == 4u64
+}
+
+test "lookup filters by user radius time action and block state" {
+    let ctx = xb_api.HotPluginContext.new("xb_blocklog")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // Old entry outside 5m window (tick 100 vs now 7000; 5m = 6000 ticks -> min_tick = 1000)
+    assert fire_block(mut ctx, xb_api.HOT_EVENT_BLOCK_BREAK, 100u64, "Alice", 0, 64, 0, 10u32, "old") == xb_api.HOT_RET_ALLOW
+    // Recent matching Alice break within r:10
+    assert fire_block(mut ctx, xb_api.HOT_EVENT_BLOCK_BREAK, 6500u64, "Alice", 3, 64, 4, 10u32, "near_hit") == xb_api.HOT_RET_ALLOW
+    // Recent Alice place within r:10 (different block state)
+    assert fire_block(mut ctx, xb_api.HOT_EVENT_BLOCK_PLACE, 6600u64, "Alice", 1, 64, 0, 55u32, "placed") == xb_api.HOT_RET_ALLOW
+    // Recent Alice break outside r:10
+    assert fire_block(mut ctx, xb_api.HOT_EVENT_BLOCK_BREAK, 6700u64, "Alice", 15, 64, 0, 10u32, "far") == xb_api.HOT_RET_ALLOW
+    // Recent Bob break within r:10
+    assert fire_block(mut ctx, xb_api.HOT_EVENT_BLOCK_BREAK, 6800u64, "Bob", 2, 64, 2, 10u32, "bob") == xb_api.HOT_RET_ALLOW
+
+    assert fire_cmd(mut ctx, 7000u64, 9u64, "Staff", 2u8, 0.0, 64.0, 0.0, "/co lookup u:Alice r:10 t:5m") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("2 match(es)")
+    assert ctx.reply_text.contains("near_hit")
+    assert ctx.reply_text.contains("placed")
+    assert !ctx.reply_text.contains("old")
+    assert !ctx.reply_text.contains("far")
+    assert !ctx.reply_text.contains("bob")
+
+    // Action + block state filter
+    assert fire_cmd(mut ctx, 7000u64, 9u64, "Staff", 2u8, 0.0, 64.0, 0.0, "/co l u:Alice a:-block b:10 r:10 t:5m") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("1 match(es)")
+    assert ctx.reply_text.contains("near_hit")
+
+    // Verify parse_duration_ticks handles s, m, h, d, compound, and raw ticks
+    assert parse_duration_ticks("30s") is .Some(600u64)
+    assert parse_duration_ticks("5m") is .Some(6000u64)
+    assert parse_duration_ticks("2h") is .Some(144000u64)
+    assert parse_duration_ticks("1d") is .Some(1728000u64)
+    assert parse_duration_ticks("1m30s") is .Some(1800u64)
+    assert parse_duration_ticks("250") is .Some(250u64)
+    assert parse_duration_ticks("bad") is .None
+}
+
+test "rollback restore undo and preview emit exact SetBlock actions in proper order" {
+    let ctx = xb_api.HotPluginContext.new("xb_blocklog")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // Two edits at same block (10, 64, 10): first place state 12, then break state 12.
+    assert fire_block(mut ctx, xb_api.HOT_EVENT_BLOCK_PLACE, 100u64, "Griefer", 10, 64, 10, 12u32, "place") == xb_api.HOT_RET_ALLOW
+    assert fire_block(mut ctx, xb_api.HOT_EVENT_BLOCK_BREAK, 120u64, "Griefer", 10, 64, 10, 12u32, "break") == xb_api.HOT_RET_ALLOW
+
+    // #preview must emit zero actions and leave rolled_back false.
+    assert fire_cmd(mut ctx, 200u64, 9u64, "Staff", 2u8, 10.0, 64.0, 10.0, "/co rb u:Griefer r:5 #preview") == xb_api.HOT_RET_CANCEL
+    assert ctx.actions.len() == 1u64
+    assert ctx.actions[0] is .SendMessage { .. }
+    assert ctx.reply_text.contains("[Preview]")
+    assert ctx.reply_text.contains("2 block change(s)")
+    assert !ctx.lists.contains("undo:staff")
+
+    // Real rollback: reverse chronological order -> break (old=12) first, then place (old=0)!
+    assert fire_cmd(mut ctx, 210u64, 9u64, "Staff", 2u8, 10.0, 64.0, 10.0, "/co rollback u:Griefer r:5") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("reverted 2 block change(s)")
+    assert ctx.actions.len() == 3u64
+    assert ctx.actions[0] is .SetBlock { x, y, z, state_id } && x == 10 && y == 64 && z == 10 && state_id == 12u32
+    assert ctx.actions[1] is .SetBlock { x, y, z, state_id } && x == 10 && y == 64 && z == 10 && state_id == 0u32
+    assert ctx.actions[2] is .SendMessage { .. }
+
+    // Undo rollback -> forward chronological order -> place (new=12), then break (new=0)!
+    assert fire_cmd(mut ctx, 220u64, 9u64, "Staff", 2u8, 10.0, 64.0, 10.0, "/co undo") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("reversed rollback (2 block change(s))")
+    assert ctx.actions.len() == 3u64
+    assert ctx.actions[0] is .SetBlock { state_id, .. } && state_id == 12u32
+    assert ctx.actions[1] is .SetBlock { state_id, .. } && state_id == 0u32
+
+    // Rollback again, then restore -> forward order (12, then 0)!
+    assert fire_cmd(mut ctx, 230u64, 9u64, "Staff", 2u8, 10.0, 64.0, 10.0, "/co rb u:Griefer r:5") == xb_api.HOT_RET_CANCEL
+    assert fire_cmd(mut ctx, 240u64, 9u64, "Staff", 2u8, 10.0, 64.0, 10.0, "/co restore u:Griefer r:5 #preview") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("[Preview] Restore would re-apply 2")
+    assert ctx.actions.len() == 1u64
+
+    assert fire_cmd(mut ctx, 250u64, 9u64, "Staff", 2u8, 10.0, 64.0, 10.0, "/co rs u:Griefer r:5") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("re-applied 2 block change(s)")
+    assert ctx.actions[0] is .SetBlock { state_id, .. } && state_id == 12u32
+    assert ctx.actions[1] is .SetBlock { state_id, .. } && state_id == 0u32
+
+    // Undo restore -> reverse order (12, then 0)!
+    assert fire_cmd(mut ctx, 260u64, 9u64, "Staff", 2u8, 10.0, 64.0, 10.0, "/co undo") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("reversed restore (2 block change(s))")
+    assert ctx.actions[0] is .SetBlock { state_id, .. } && state_id == 12u32
+    assert ctx.actions[1] is .SetBlock { state_id, .. } && state_id == 0u32
+}
+
+test "purge drops old entries and cleans empty chunk buckets" {
+    let ctx = xb_api.HotPluginContext.new("xb_blocklog")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert fire_block(mut ctx, xb_api.HOT_EVENT_BLOCK_BREAK, 100u64, "Alice", 0, 64, 0, 1u32, "old1") == xb_api.HOT_RET_ALLOW
+    assert fire_block(mut ctx, xb_api.HOT_EVENT_BLOCK_BREAK, 500u64, "Alice", 100, 64, 100, 2u32, "old2") == xb_api.HOT_RET_ALLOW
+    assert fire_block(mut ctx, xb_api.HOT_EVENT_BLOCK_BREAK, 6500u64, "Bob", 200, 64, 200, 3u32, "fresh") == xb_api.HOT_RET_ALLOW
+    assert chunk_bucket_count(ctx) == 3u64
+
+    // At tick 7000, purge t:5m (6000 ticks) -> cutoff = 1000 -> drops old1 & old2.
+    assert fire_cmd(mut ctx, 7000u64, 9u64, "Staff", 2u8, 0.0, 64.0, 0.0, "/co purge t:5m") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Purged 2")
+    assert entry_count(ctx) == 1u64
+    assert chunk_bucket_count(ctx) == 1u64
+    assert !ctx.lists.contains("chunk:0,0")
+    assert ctx.lists.contains("chunk:12,12")
+}
+
+test "ring buffer cap enforces MAX_LOG_ENTRIES bound" {
+    let ctx = xb_api.HotPluginContext.new("xb_blocklog")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    // Pre-populate MAX_LOG_ENTRIES entries directly and append 3 more via append_entry
+    // so both native and VM runs execute instantly while verifying the exact 8192 cap.
+    let seeded: Vec<str> = Vec.with_capacity(MAX_LOG_ENTRIES)
+    for i in 1u64..=MAX_LOG_ENTRIES {
+        let e = LogEntry {
+            id: i,
+            tick: i,
+            action: xb_api.own_str(ACTION_BREAK),
+            actor: xb_api.own_str("Seed"),
+            x: 0,
+            y: 64,
+            z: 0,
+            old_state: 1u32,
+            new_state: 0u32,
+            detail: xb_api.own_str(""),
+            rolled_back: false,
+        }
+        seeded.push(encode_entry(e))
+    }
+    ctx.lists.insert(xb_api.own_str(LIST_LOG_ENTRIES), seeded)
+    ctx.counters.insert(xb_api.own_str(COUNTER_NEXT_ID), MAX_LOG_ENTRIES.cast_signed())
+
+    let id1 = append_entry(mut ctx, 9001u64, ACTION_PLACE, "New", 16, 64, 0, 0u32, 7u32, "a")
+    let id2 = append_entry(mut ctx, 9002u64, ACTION_PLACE, "New", 16, 64, 0, 0u32, 8u32, "b")
+    let id3 = append_entry(mut ctx, 9003u64, ACTION_PLACE, "New", 16, 64, 0, 0u32, 9u32, "c")
+    assert id1 == MAX_LOG_ENTRIES + 1u64
+    assert id2 == MAX_LOG_ENTRIES + 2u64
+    assert id3 == MAX_LOG_ENTRIES + 3u64
+    assert entry_count(ctx) == MAX_LOG_ENTRIES
+    assert ctx.counters.lookup(COUNTER_EVICTED) is .Some(ev) && ev == 3i64
+    if ctx.lists.get_view(LIST_LOG_ENTRIES) is .Some(entries) {
+        assert decode_entry(entries[0]) is .Some(first) && first.id == 4u64
+        assert decode_entry(entries[entries.len() - 1u64]) is .Some(last) && last.id == id3
+    }
+}
+
+test "hot reload preserves journal undo stack inspector flags and non-op denied" {
+    let ctx = xb_api.HotPluginContext.new("xb_blocklog")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert fire_block(mut ctx, xb_api.HOT_EVENT_BLOCK_PLACE, 10u64, "Alice", 2, 64, 2, 5u32, "oak") == xb_api.HOT_RET_ALLOW
+    assert fire_cmd(mut ctx, 20u64, 9u64, "Staff", 2u8, 2.0, 64.0, 2.0, "/co inspect") == xb_api.HOT_RET_CANCEL
+    assert fire_cmd(mut ctx, 30u64, 9u64, "Staff", 2u8, 2.0, 64.0, 2.0, "/co rb u:Alice r:5") == xb_api.HOT_RET_CANCEL
+
+    // Simulate live /xreload
+    ctx.reload_count = 1u64
+    ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, 40u64, 2u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert entry_count(ctx) == 1u64
+    assert is_inspecting(ctx, "staff")
+    assert ctx.lists.contains("undo:staff")
+
+    // Commands still work after reload + undo restores preserved rollback!
+    assert fire_cmd(mut ctx, 41u64, 9u64, "Staff", 2u8, 2.0, 64.0, 2.0, "/co status") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("entries=1/8192")
+    assert ctx.reply_text.contains("reloads=1")
+    assert fire_cmd(mut ctx, 42u64, 9u64, "Staff", 2u8, 2.0, 64.0, 2.0, "/coreprotect version") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains(PLUGIN_VERSION_LABEL)
+    assert fire_cmd(mut ctx, 43u64, 9u64, "Staff", 2u8, 2.0, 64.0, 2.0, "/core reload") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("entries=1")
+    assert fire_cmd(mut ctx, 44u64, 9u64, "Staff", 2u8, 2.0, 64.0, 2.0, "/co tp 12 70 -4") == xb_api.HOT_RET_CANCEL
+    assert ctx.actions[0] is .Teleport { target, x, y, z, .. }
+        && target == 9u64 && x == 12.0 && y == 70.0 && z == -4.0
+    assert fire_cmd(mut ctx, 45u64, 9u64, "Staff", 2u8, 2.0, 64.0, 2.0, "/co near 5") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("1 match(es)")
+    assert fire_cmd(mut ctx, 46u64, 9u64, "Staff", 2u8, 2.0, 64.0, 2.0, "/co undo") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("reversed rollback (1")
+    assert fire_cmd(mut ctx, 47u64, 9u64, "Staff", 2u8, 2.0, 64.0, 2.0, "/co help") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("/co rollback|rb")
+
+    // Non-op denied
+    assert fire_cmd(mut ctx, 50u64, 2u64, "Guest", 0u8, 0.0, 64.0, 0.0, "/co lookup") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("operator permission")
+}
+
+test "container kill chat command and session events are logged" {
+    let ctx = xb_api.HotPluginContext.new("xb_blocklog")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    ctx.prepare_event(xb_api.HOT_EVENT_CONTAINER_CLICK, 10u64, 1u64)
+    ctx.actor_name = xb_api.own_str("Alice")
+    ctx.block_x = 1
+    ctx.block_y = 64
+    ctx.block_z = 2
+    ctx.int_arg = 5i64
+    ctx.text_arg = xb_api.own_str("chest")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    ctx.prepare_event(xb_api.HOT_EVENT_ENTITY_KILL, 20u64, 1u64)
+    ctx.actor_name = xb_api.own_str("Alice")
+    ctx.target_name = xb_api.own_str("Zombie")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_CHAT, 30u64, 1u64)
+    ctx.actor_name = xb_api.own_str("Alice")
+    ctx.text_arg = xb_api.own_str("hi")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_JOIN, 40u64, 1u64)
+    ctx.actor_name = xb_api.own_str("Alice")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    ctx.prepare_event(xb_api.HOT_EVENT_PLAYER_QUIT, 50u64, 0u64)
+    ctx.actor_name = xb_api.own_str("Alice")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    ctx.prepare_event(xb_api.HOT_EVENT_COMMAND, 60u64, 1u64)
+    ctx.actor_name = xb_api.own_str("Alice")
+    ctx.text_arg = xb_api.own_str("/spawn")
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    assert entry_count(ctx) == 6u64
+    assert fire_cmd(mut ctx, 65u64, 9u64, "Staff", 2u8, 0.0, 64.0, 0.0, "/co l a:container") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("slot=5 chest")
+    assert fire_cmd(mut ctx, 65u64, 9u64, "Staff", 2u8, 0.0, 64.0, 0.0, "/co l a:kill") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("Zombie")
+    assert fire_cmd(mut ctx, 65u64, 9u64, "Staff", 2u8, 0.0, 64.0, 0.0, "/co l a:chat") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("hi")
+    assert fire_cmd(mut ctx, 65u64, 9u64, "Staff", 2u8, 0.0, 64.0, 0.0, "/co l a:session") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("2 match(es)")
+    assert fire_cmd(mut ctx, 65u64, 9u64, "Staff", 2u8, 0.0, 64.0, 0.0, "/co l a:command") == xb_api.HOT_RET_CANCEL
+    assert ctx.reply_text.contains("/spawn")
+}
+
+priv fn fuzz_actor(idx: u64) -> str {
+    if idx == 0u64 { "Alice" }
+    else if idx == 1u64 { "Bob" }
+    else { "Carol" }
+}
+
+priv fn run_blocklog_fuzz_ops(ops: [u8]) -> (u64, u64, u64, u64) {
+    let ctx = xb_api.HotPluginContext.new("xb_blocklog")
+    ctx.prepare_event(xb_api.HOT_EVENT_LOAD, 0u64, 0u64)
+    assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+
+    for idx in 0u64..ops.len() {
+        let tick = (idx + 1u64) * 20u64
+        let b = ops[idx].to_u64()
+        let op = b % 8u64
+        let a_idx = (b / 8u64) % 3u64
+        let actor = fuzz_actor(a_idx)
+        let bx = ((b / 24u64) % 5u64).to_i32()
+        let bz = ((b / 48u64) % 5u64).to_i32()
+        let st = ((b % 11u64) + 1u64).to_u32()
+
+        if op == 0u64 {
+            assert fire_block(mut ctx, xb_api.HOT_EVENT_BLOCK_PLACE, tick, actor, bx, 64, bz, st, "p") == xb_api.HOT_RET_ALLOW
+        } else if op == 1u64 {
+            assert fire_block(mut ctx, xb_api.HOT_EVENT_BLOCK_BREAK, tick, actor, bx, 64, bz, st, "b") == xb_api.HOT_RET_ALLOW
+        } else if op == 2u64 {
+            assert fire_cmd(mut ctx, tick, 9u64, "Staff", 2u8, 2.0, 64.0, 2.0, "/co rb r:10") == xb_api.HOT_RET_CANCEL
+        } else if op == 3u64 {
+            assert fire_cmd(mut ctx, tick, 9u64, "Staff", 2u8, 2.0, 64.0, 2.0, "/co rs r:10") == xb_api.HOT_RET_CANCEL
+        } else if op == 4u64 {
+            assert fire_cmd(mut ctx, tick, 9u64, "Staff", 2u8, 2.0, 64.0, 2.0, "/co undo") == xb_api.HOT_RET_CANCEL
+        } else if op == 5u64 {
+            let before = entry_count(ctx)
+            assert fire_cmd(mut ctx, tick, 9u64, "Staff", 2u8, 2.0, 64.0, 2.0, "/co rb r:10 #preview") == xb_api.HOT_RET_CANCEL
+            assert entry_count(ctx) == before
+            assert ctx.actions.len() == 1u64
+        } else if op == 6u64 {
+            assert fire_cmd(mut ctx, tick, 9u64, "Staff", 2u8, 2.0, 64.0, 2.0, "/co l u:$actor r:10") == xb_api.HOT_RET_CANCEL
+        } else {
+            let before = entry_count(ctx)
+            ctx.reload_count += 1u64
+            ctx.prepare_event(xb_api.HOT_EVENT_RELOAD, tick, 2u64)
+            assert handle_event(mut ctx) == xb_api.HOT_RET_ALLOW
+            assert entry_count(ctx) == before
+        }
+        assert entry_count(ctx) <= MAX_LOG_ENTRIES
+    }
+
+    let rollbacks = (ctx.counters.lookup(COUNTER_ROLLBACKS) ?? 0i64).cast_unsigned()
+    let restores = (ctx.counters.lookup(COUNTER_RESTORES) ?? 0i64).cast_unsigned()
+    (entry_count(ctx), chunk_bucket_count(ctx), rollbacks, restores)
+}
+
+/// Pure-Blood VM-fuzzable determinism and invariant test (`blood test plugins/xb_blocklog --engine vm --fuzz 3s`).
+test "fuzz blocklog journal query rollback restore undo and reload invariants" (seed: u64, mut random: std.Tape) {
+    let _ = seed
+    let ops = random.bytes(48u64)
+    let r1 = run_blocklog_fuzz_ops(ops.view_of())
+    let r2 = run_blocklog_fuzz_ops(ops.view_of())
+    assert r1 == r2
+}

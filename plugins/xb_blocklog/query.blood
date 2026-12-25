@@ -1,0 +1,793 @@
+/// CoreProtect-compatible query parser, lookup pagination, rollback, restore, undo, and purge engine.
+namespace xb_blocklog
+
+pub const MASK_BREAK: u32 = 1u32
+pub const MASK_PLACE: u32 = 2u32
+pub const MASK_INTERACT: u32 = 4u32
+pub const MASK_CONTAINER: u32 = 8u32
+pub const MASK_KILL: u32 = 16u32
+pub const MASK_CHAT: u32 = 32u32
+pub const MASK_CMD: u32 = 64u32
+pub const MASK_SESSION: u32 = 128u32
+pub const MASK_BLOCKS: u32 = 3u32
+pub const MASK_INSPECT: u32 = 15u32
+pub const MASK_ALL: u32 = 255u32
+
+pub const MAX_CHUNK_SCAN_AREA: i64 = 256i64
+pub const MAX_RADIUS_CLAMP: i32 = 1000000
+
+/// Parsed `/co` query filter parameters.
+@derive(Eq, Show)
+pub struct BlockQuery {
+    pub user: Option<str>,
+    pub time_ticks: Option<u64>,
+    pub has_radius: bool,
+    pub center_x: i32,
+    pub center_y: i32,
+    pub center_z: i32,
+    pub radius: i32,
+    pub exact_block: bool,
+    pub action_mask: u32,
+    pub explicit_action: bool,
+    pub block_state: Option<u32>,
+    pub preview: bool,
+    pub page: u64,
+    pub global: bool,
+}
+
+pub enum ParseQueryResult {
+    Ok { query: BlockQuery }
+    Err { message: str }
+}
+
+@derive(Eq, Show)
+pub struct LookupResult {
+    pub total: u64,
+    pub page: u64,
+    pub total_pages: u64,
+    pub entries: Vec<LogEntry>,
+}
+
+@derive(Eq, Show)
+pub struct ChangeResult {
+    pub changed: u64,
+    pub preview: bool,
+    pub truncated: bool,
+    pub entry_ids: Vec<u64>,
+    pub summary: str,
+}
+
+pub fn action_bit(action: str) -> u32 {
+    if action == ACTION_BREAK { MASK_BREAK }
+    else if action == ACTION_PLACE { MASK_PLACE }
+    else if action == ACTION_INTERACT { MASK_INTERACT }
+    else if action == ACTION_CONTAINER { MASK_CONTAINER }
+    else if action == ACTION_KILL { MASK_KILL }
+    else if action == ACTION_CHAT { MASK_CHAT }
+    else if action == ACTION_CMD { MASK_CMD }
+    else if action == ACTION_SESSION { MASK_SESSION }
+    else { 0u32 }
+}
+
+pub fn parse_action_token(raw: str) -> Option<u32> {
+    let lower = ascii_lower(raw.trim())
+    if lower == "+block" || lower == "+blocks" { .Some(MASK_PLACE) }
+    else if lower == "-block" || lower == "-blocks" { .Some(MASK_BREAK) }
+    else if lower == "block" || lower == "blocks" { .Some(MASK_BLOCKS) }
+    else if lower == "click" || lower == "interact" { .Some(MASK_INTERACT) }
+    else if lower == "container" || lower == "chest" { .Some(MASK_CONTAINER) }
+    else if lower == "kill" || lower == "entity" { .Some(MASK_KILL) }
+    else if lower == "chat" { .Some(MASK_CHAT) }
+    else if lower == "command" || lower == "cmd" { .Some(MASK_CMD) }
+    else if lower == "session" || lower == "join" || lower == "quit" { .Some(MASK_SESSION) }
+    else if lower == "all" { .Some(MASK_ALL) }
+    else { .None }
+}
+
+pub fn parse_action_mask(raw: str) -> Option<u32> {
+    let parts = raw.split(",")
+    let mask: u32 = 0u32
+    for i in 0u64..parts.len() {
+        let .Some(bit) = parse_action_token(parts[i]) else { return .None }
+        mask = mask | bit
+    }
+    if mask == 0u32 { .None } else { .Some(mask) }
+}
+
+/// Parses a duration such as `30s`, `5m`, `2h`, `1d`, `1w`, compound `1h30m`, `100t`, or bare ticks.
+pub fn parse_duration_ticks(raw: str) -> Option<u64> {
+    let s = ascii_lower(raw.trim())
+    if s.is_empty() {
+        return .None
+    }
+    if parse_u64_opt(s) is .Some(ticks) {
+        return .Some(ticks)
+    }
+    let n = s.len()
+    let i: u64 = 0u64
+    let total: u64 = 0u64
+    let saw_part = false
+    while i < n {
+        let num_start = i
+        while i < n && s.byte(i) >= 48u8 && s.byte(i) <= 57u8 {
+            i += 1u64
+        }
+        if i == num_start || i >= n {
+            return .None
+        }
+        let .Some(val) = parse_u64_opt(s[num_start..i]) else { return .None }
+        let unit = s.byte(i)
+        i += 1u64
+        let mult: u64 = if unit == 116u8 {
+            1u64
+        } else if unit == 115u8 {
+            TICKS_PER_SEC
+        } else if unit == 109u8 {
+            TICKS_PER_SEC * 60u64
+        } else if unit == 104u8 {
+            TICKS_PER_SEC * 3600u64
+        } else if unit == 100u8 {
+            TICKS_PER_SEC * 86400u64
+        } else if unit == 119u8 {
+            TICKS_PER_SEC * 604800u64
+        } else {
+            return .None
+        }
+        if val > std.u64.MAX / mult {
+            return .None
+        }
+        let term = val * mult
+        if total > std.u64.MAX - term {
+            return .None
+        }
+        total += term
+        saw_part = true
+    }
+    if saw_part { .Some(total) } else { .None }
+}
+
+/// Parses CoreProtect-compatible filter arguments into a `BlockQuery`.
+pub fn parse_query(
+    args: str,
+    actor_x: i32,
+    actor_y: i32,
+    actor_z: i32,
+    default_mask: u32,
+) -> ParseQueryResult {
+    let user: Option<str> = .None
+    let time_ticks: Option<u64> = .None
+    let has_radius = false
+    let radius: i32 = 0
+    let action_mask: u32 = default_mask
+    let explicit_action = false
+    let block_state: Option<u32> = .None
+    let preview = false
+    let page: u64 = 1u64
+    let global = false
+
+    let tokens = args.trim().split(" ")
+    for i in 0u64..tokens.len() {
+        let tok = tokens[i].trim()
+        if tok.is_empty() {
+            continue
+        }
+        let lower = ascii_lower(tok)
+        if lower == "#preview" {
+            preview = true
+        } else if lower == "#global" {
+            global = true
+            has_radius = false
+        } else if lower.starts_with("u:") || lower.starts_with("user:") {
+            let colon = lower.find(":") catch { NotFound { .. } => 0u64 }
+            let val = lower[colon + 1u64..lower.len()].trim()
+            if val.is_empty() {
+                return .Err { message: xb_api.own_str("Missing username after u:") }
+            }
+            user = .Some(xb_api.own_str(val))
+        } else if lower.starts_with("t:") || lower.starts_with("time:") {
+            let colon = lower.find(":") catch { NotFound { .. } => 0u64 }
+            let val = tok[colon + 1u64..tok.len()].trim()
+            let .Some(ticks) = parse_duration_ticks(val) else {
+                return .Err { message: xb_api.own_str("Invalid time value: $val") }
+            }
+            time_ticks = .Some(ticks)
+        } else if lower.starts_with("r:") || lower.starts_with("radius:") {
+            let colon = lower.find(":") catch { NotFound { .. } => 0u64 }
+            let val = lower[colon + 1u64..lower.len()].trim()
+            if val == "#global" || val == "global" {
+                global = true
+                has_radius = false
+            } else {
+                let .Some(r) = parse_i32_opt(val) else {
+                    return .Err { message: xb_api.own_str("Invalid radius value: $val") }
+                }
+                if r < 0 || r > MAX_RADIUS_CLAMP {
+                    return .Err { message: xb_api.own_str("Radius out of range (0..=$MAX_RADIUS_CLAMP): $r") }
+                }
+                has_radius = true
+                global = false
+                radius = r
+            }
+        } else if lower.starts_with("a:") || lower.starts_with("action:") {
+            let colon = lower.find(":") catch { NotFound { .. } => 0u64 }
+            let val = lower[colon + 1u64..lower.len()].trim()
+            let .Some(m) = parse_action_mask(val) else {
+                return .Err { message: xb_api.own_str("Invalid action filter: $val") }
+            }
+            action_mask = m
+            explicit_action = true
+        } else if lower.starts_with("b:") || lower.starts_with("block:") {
+            let colon = lower.find(":") catch { NotFound { .. } => 0u64 }
+            let val = lower[colon + 1u64..lower.len()].trim()
+            let .Some(st) = parse_u32_opt(val) else {
+                return .Err { message: xb_api.own_str("Invalid block state ID: $val") }
+            }
+            block_state = .Some(st)
+        } else if lower.starts_with("p:") || lower.starts_with("page:") {
+            let colon = lower.find(":") catch { NotFound { .. } => 0u64 }
+            let val = lower[colon + 1u64..lower.len()].trim()
+            let .Some(p) = parse_u64_opt(val) else {
+                return .Err { message: xb_api.own_str("Invalid page number: $val") }
+            }
+            page = if p == 0u64 { 1u64 } else { p }
+        } else if parse_u64_opt(tok) is .Some(p) {
+            page = if p == 0u64 { 1u64 } else { p }
+        } else {
+            return .Err { message: xb_api.own_str("Unknown parameter: $tok") }
+        }
+    }
+
+    .Ok {
+        query: BlockQuery {
+            user,
+            time_ticks,
+            has_radius,
+            center_x: actor_x,
+            center_y: actor_y,
+            center_z: actor_z,
+            radius,
+            exact_block: false,
+            action_mask,
+            explicit_action,
+            block_state,
+            preview,
+            page,
+            global,
+        },
+    }
+}
+
+pub fn inspect_query_at(x: i32, y: i32, z: i32) -> BlockQuery {
+    BlockQuery {
+        user: .None,
+        time_ticks: .None,
+        has_radius: false,
+        center_x: x,
+        center_y: y,
+        center_z: z,
+        radius: 0,
+        exact_block: true,
+        action_mask: MASK_INSPECT,
+        explicit_action: false,
+        block_state: .None,
+        preview: false,
+        page: 1u64,
+        global: false,
+    }
+}
+
+/// Checks whether a decoded `LogEntry` satisfies `q` at server tick `now_tick`.
+pub fn entry_matches_query(e: LogEntry, q: BlockQuery, now_tick: u64) -> bool {
+    if (action_bit(e.action) & q.action_mask) == 0u32 {
+        return false
+    }
+    if q.user is .Some(u) {
+        if ascii_lower(e.actor) != u {
+            return false
+        }
+    }
+    if q.time_ticks is .Some(window) {
+        let min_tick = if now_tick > window { now_tick - window } else { 0u64 }
+        if e.tick < min_tick || e.tick > now_tick {
+            return false
+        }
+    }
+    if q.block_state is .Some(st) {
+        if e.old_state != st && e.new_state != st {
+            return false
+        }
+    }
+    if q.exact_block {
+        return e.x == q.center_x && e.y == q.center_y && e.z == q.center_z
+    }
+    if q.has_radius && !q.global {
+        if q.radius < 0 {
+            return false
+        }
+        let a = xb_math.BlockPos.new(e.x, e.y, e.z)
+        let b = xb_math.BlockPos.new(q.center_x, q.center_y, q.center_z)
+        let r64 = q.radius.to_i64()
+        let max_sq = r64 * r64
+        if xb_math.BlockPos.dist_sq(a, b) > max_sq {
+            return false
+        }
+    }
+    true
+}
+
+/// Returns a chunk-bucket candidate ID set when `q` covers a bounded spatial region.
+priv fn query_candidate_ids(ctx: xb_api.HotPluginContext, q: BlockQuery) -> Option<Set<u64>> {
+    // Non-spatial actions are not indexed into chunk buckets.
+    if (q.action_mask & (MASK_CHAT | MASK_CMD | MASK_SESSION)) != 0u32 {
+        return .None
+    }
+    if q.exact_block {
+        let cp = xb_math.BlockPos.new(q.center_x, q.center_y, q.center_z).chunk_pos()
+        return .Some(collect_chunk_candidates(ctx, cp.x, cp.x, cp.z, cp.z))
+    }
+    if q.has_radius && !q.global && q.radius >= 0 && q.radius <= MAX_RADIUS_CLAMP {
+        let min_p = xb_math.BlockPos.new(q.center_x - q.radius, 0, q.center_z - q.radius).chunk_pos()
+        let max_p = xb_math.BlockPos.new(q.center_x + q.radius, 0, q.center_z + q.radius).chunk_pos()
+        let w = (max_p.x - min_p.x).to_i64() + 1i64
+        let h = (max_p.z - min_p.z).to_i64() + 1i64
+        if w > 0i64 && h > 0i64 && w * h <= MAX_CHUNK_SCAN_AREA {
+            return .Some(collect_chunk_candidates(ctx, min_p.x, max_p.x, min_p.z, max_p.z))
+        }
+    }
+    .None
+}
+
+/// Runs a paginated lookup query returning matching entries newest-first.
+pub fn execute_lookup(ctx: xb_api.HotPluginContext, q: BlockQuery, page_size: u64) -> LookupResult {
+    let eff_page_size = if page_size == 0u64 { DEFAULT_PAGE_SIZE } else { page_size }
+    let req_page = if q.page == 0u64 { 1u64 } else { q.page }
+    let candidates = query_candidate_ids(ctx, q)
+    let matched: Vec<LogEntry> = []
+
+    if ctx.lists.get_view(LIST_LOG_ENTRIES) is .Some(raw_entries) {
+        let n = raw_entries.len()
+        let i = n
+        while i > 0u64 {
+            i -= 1u64
+            if decode_entry(raw_entries[i]) is .Some(e) {
+                if candidates is .Some(cand) {
+                    if !cand.contains(e.id) {
+                        continue
+                    }
+                }
+                if entry_matches_query(e, q, ctx.tick) {
+                    matched.push(e)
+                }
+            }
+        }
+    }
+
+    let total = matched.len()
+    let total_pages = if total == 0u64 {
+        1u64
+    } else {
+        (total + eff_page_size - 1u64) / eff_page_size
+    }
+    let page = if req_page > total_pages { total_pages } else { req_page }
+    let start = if total == 0u64 { 0u64 } else { (page - 1u64) * eff_page_size }
+    let end = if start + eff_page_size < total { start + eff_page_size } else { total }
+    let page_entries: Vec<LogEntry> = Vec.with_capacity(end - start)
+    for j in start..end {
+        page_entries.push(matched[j].clone())
+    }
+    LookupResult {
+        total,
+        page,
+        total_pages,
+        entries: page_entries,
+    }
+}
+
+/// Rolls back matching non-rolled-back block edits in reverse chronological order.
+pub fn execute_rollback(
+    mut ctx: xb_api.HotPluginContext,
+    q: BlockQuery,
+    actor_lower: str,
+) -> ChangeResult {
+    let eff_mask = q.action_mask & MASK_BLOCKS
+    if eff_mask == 0u32 {
+        return ChangeResult {
+            changed: 0u64,
+            preview: q.preview,
+            truncated: false,
+            entry_ids: [],
+            summary: xb_api.own_str("No block action selected for rollback."),
+        }
+    }
+    let bq = BlockQuery {
+        user: q.user.clone(),
+        time_ticks: q.time_ticks,
+        has_radius: q.has_radius,
+        center_x: q.center_x,
+        center_y: q.center_y,
+        center_z: q.center_z,
+        radius: q.radius,
+        exact_block: q.exact_block,
+        action_mask: eff_mask,
+        explicit_action: q.explicit_action,
+        block_state: q.block_state,
+        preview: q.preview,
+        page: q.page,
+        global: q.global,
+    }
+    let candidates = query_candidate_ids(ctx, bq)
+    let now_tick = ctx.tick
+    let changed: u64 = 0u64
+    let truncated = false
+    let ids: Vec<u64> = []
+
+    if q.preview {
+        if ctx.lists.get_view(LIST_LOG_ENTRIES) is .Some(raw_entries) {
+            let i = raw_entries.len()
+            while i > 0u64 {
+                i -= 1u64
+                if decode_entry(raw_entries[i]) is .Some(e) {
+                    if e.rolled_back {
+                        continue
+                    }
+                    if candidates is .Some(cand) {
+                        if !cand.contains(e.id) {
+                            continue
+                        }
+                    }
+                    if entry_matches_query(e, bq, now_tick) {
+                        if changed >= MAX_ROLLBACK_BLOCKS {
+                            truncated = true
+                            break
+                        }
+                        ids.push(e.id)
+                        changed += 1u64
+                    }
+                }
+            }
+        }
+        let trunc_note = if truncated { " (capped at $MAX_ROLLBACK_BLOCKS)" } else { "" }
+        return ChangeResult {
+            changed,
+            preview: true,
+            truncated,
+            entry_ids: ids,
+            summary: xb_api.own_str("[Preview] Rollback would revert $changed block change(s)$trunc_note."),
+        }
+    }
+
+    let entries = ctx.lists.remove(LIST_LOG_ENTRIES) ?? []
+    let i = entries.len()
+    while i > 0u64 {
+        i -= 1u64
+        if decode_entry(entries[i]) is .Some(e) {
+            if e.rolled_back {
+                continue
+            }
+            if candidates is .Some(cand) {
+                if !cand.contains(e.id) {
+                    continue
+                }
+            }
+            if entry_matches_query(e, bq, now_tick) {
+                if changed >= MAX_ROLLBACK_BLOCKS {
+                    truncated = true
+                    break
+                }
+                ctx.emit_set_block(e.x, e.y, e.z, e.old_state)
+                ids.push(e.id)
+                let updated = LogEntry {
+                    id: e.id,
+                    tick: e.tick,
+                    action: e.action,
+                    actor: e.actor,
+                    x: e.x,
+                    y: e.y,
+                    z: e.z,
+                    old_state: e.old_state,
+                    new_state: e.new_state,
+                    detail: e.detail,
+                    rolled_back: true,
+                }
+                entries[i] = encode_entry(updated)
+                changed += 1u64
+            }
+        }
+    }
+    ctx.lists.insert(xb_api.own_str(LIST_LOG_ENTRIES), entries)
+    if changed > 0u64 {
+        push_undo_batch(mut ctx, actor_lower, true, ids.view_of())
+        let _ = add_counter(mut ctx, COUNTER_ROLLBACKS, 1i64)
+    }
+    let trunc_note = if truncated { " (capped at $MAX_ROLLBACK_BLOCKS)" } else { "" }
+    ChangeResult {
+        changed,
+        preview: false,
+        truncated,
+        entry_ids: ids,
+        summary: xb_api.own_str("Rollback complete: reverted $changed block change(s)$trunc_note."),
+    }
+}
+
+/// Restores matching rolled-back block edits in forward chronological order.
+pub fn execute_restore(
+    mut ctx: xb_api.HotPluginContext,
+    q: BlockQuery,
+    actor_lower: str,
+) -> ChangeResult {
+    let eff_mask = q.action_mask & MASK_BLOCKS
+    if eff_mask == 0u32 {
+        return ChangeResult {
+            changed: 0u64,
+            preview: q.preview,
+            truncated: false,
+            entry_ids: [],
+            summary: xb_api.own_str("No block action selected for restore."),
+        }
+    }
+    let bq = BlockQuery {
+        user: q.user.clone(),
+        time_ticks: q.time_ticks,
+        has_radius: q.has_radius,
+        center_x: q.center_x,
+        center_y: q.center_y,
+        center_z: q.center_z,
+        radius: q.radius,
+        exact_block: q.exact_block,
+        action_mask: eff_mask,
+        explicit_action: q.explicit_action,
+        block_state: q.block_state,
+        preview: q.preview,
+        page: q.page,
+        global: q.global,
+    }
+    let candidates = query_candidate_ids(ctx, bq)
+    let now_tick = ctx.tick
+    let changed: u64 = 0u64
+    let truncated = false
+    let ids: Vec<u64> = []
+
+    if q.preview {
+        if ctx.lists.get_view(LIST_LOG_ENTRIES) is .Some(raw_entries) {
+            for i in 0u64..raw_entries.len() {
+                if decode_entry(raw_entries[i]) is .Some(e) {
+                    if !e.rolled_back {
+                        continue
+                    }
+                    if candidates is .Some(cand) {
+                        if !cand.contains(e.id) {
+                            continue
+                        }
+                    }
+                    if entry_matches_query(e, bq, now_tick) {
+                        if changed >= MAX_ROLLBACK_BLOCKS {
+                            truncated = true
+                            break
+                        }
+                        ids.push(e.id)
+                        changed += 1u64
+                    }
+                }
+            }
+        }
+        let trunc_note = if truncated { " (capped at $MAX_ROLLBACK_BLOCKS)" } else { "" }
+        return ChangeResult {
+            changed,
+            preview: true,
+            truncated,
+            entry_ids: ids,
+            summary: xb_api.own_str("[Preview] Restore would re-apply $changed block change(s)$trunc_note."),
+        }
+    }
+
+    let entries = ctx.lists.remove(LIST_LOG_ENTRIES) ?? []
+    for i in 0u64..entries.len() {
+        if decode_entry(entries[i]) is .Some(e) {
+            if !e.rolled_back {
+                continue
+            }
+            if candidates is .Some(cand) {
+                if !cand.contains(e.id) {
+                    continue
+                }
+            }
+            if entry_matches_query(e, bq, now_tick) {
+                if changed >= MAX_ROLLBACK_BLOCKS {
+                    truncated = true
+                    break
+                }
+                ctx.emit_set_block(e.x, e.y, e.z, e.new_state)
+                ids.push(e.id)
+                let updated = LogEntry {
+                    id: e.id,
+                    tick: e.tick,
+                    action: e.action,
+                    actor: e.actor,
+                    x: e.x,
+                    y: e.y,
+                    z: e.z,
+                    old_state: e.old_state,
+                    new_state: e.new_state,
+                    detail: e.detail,
+                    rolled_back: false,
+                }
+                entries[i] = encode_entry(updated)
+                changed += 1u64
+            }
+        }
+    }
+    ctx.lists.insert(xb_api.own_str(LIST_LOG_ENTRIES), entries)
+    if changed > 0u64 {
+        push_undo_batch(mut ctx, actor_lower, false, ids.view_of())
+        let _ = add_counter(mut ctx, COUNTER_RESTORES, 1i64)
+    }
+    let trunc_note = if truncated { " (capped at $MAX_ROLLBACK_BLOCKS)" } else { "" }
+    ChangeResult {
+        changed,
+        preview: false,
+        truncated,
+        entry_ids: ids,
+        summary: xb_api.own_str("Restore complete: re-applied $changed block change(s)$trunc_note."),
+    }
+}
+
+/// Reverses the last rollback or restore batch executed by `actor_lower`.
+pub fn execute_undo(mut ctx: xb_api.HotPluginContext, actor_lower: str) -> ChangeResult {
+    let .Some(batch) = pop_undo_batch(mut ctx, actor_lower) else {
+        return ChangeResult {
+            changed: 0u64,
+            preview: false,
+            truncated: false,
+            entry_ids: [],
+            summary: xb_api.own_str("No previous rollback or restore to undo."),
+        }
+    }
+    let target_ids: Set<u64> = Set.new()
+    for k in 0u64..batch.ids.len() {
+        let _ = target_ids.insert(batch.ids[k])
+    }
+    let entries = ctx.lists.remove(LIST_LOG_ENTRIES) ?? []
+    let changed: u64 = 0u64
+    let undone_ids: Vec<u64> = []
+
+    if batch.was_rollback {
+        // Undo rollback -> re-apply new_state in forward chronological order.
+        for i in 0u64..entries.len() {
+            if decode_entry(entries[i]) is .Some(e) {
+                if e.rolled_back && target_ids.contains(e.id) {
+                    ctx.emit_set_block(e.x, e.y, e.z, e.new_state)
+                    undone_ids.push(e.id)
+                    let updated = LogEntry {
+                        id: e.id,
+                        tick: e.tick,
+                        action: e.action,
+                        actor: e.actor,
+                        x: e.x,
+                        y: e.y,
+                        z: e.z,
+                        old_state: e.old_state,
+                        new_state: e.new_state,
+                        detail: e.detail,
+                        rolled_back: false,
+                    }
+                    entries[i] = encode_entry(updated)
+                    changed += 1u64
+                }
+            }
+        }
+    } else {
+        // Undo restore -> revert to old_state in reverse chronological order.
+        let i = entries.len()
+        while i > 0u64 {
+            i -= 1u64
+            if decode_entry(entries[i]) is .Some(e) {
+                if !e.rolled_back && target_ids.contains(e.id) {
+                    ctx.emit_set_block(e.x, e.y, e.z, e.old_state)
+                    undone_ids.push(e.id)
+                    let updated = LogEntry {
+                        id: e.id,
+                        tick: e.tick,
+                        action: e.action,
+                        actor: e.actor,
+                        x: e.x,
+                        y: e.y,
+                        z: e.z,
+                        old_state: e.old_state,
+                        new_state: e.new_state,
+                        detail: e.detail,
+                        rolled_back: true,
+                    }
+                    entries[i] = encode_entry(updated)
+                    changed += 1u64
+                }
+            }
+        }
+    }
+    ctx.lists.insert(xb_api.own_str(LIST_LOG_ENTRIES), entries)
+    let op_name = if batch.was_rollback { "rollback" } else { "restore" }
+    ChangeResult {
+        changed,
+        preview: false,
+        truncated: false,
+        entry_ids: undone_ids,
+        summary: xb_api.own_str("Undo complete: reversed $op_name ($changed block change(s))."),
+    }
+}
+
+/// Drops all log entries strictly older than `older_than_ticks` before `ctx.tick`
+/// and prunes their IDs from spatial chunk buckets.
+pub fn execute_purge(mut ctx: xb_api.HotPluginContext, older_than_ticks: u64) -> u64 {
+    let cutoff = if ctx.tick > older_than_ticks { ctx.tick - older_than_ticks } else { 0u64 }
+    let entries = ctx.lists.remove(LIST_LOG_ENTRIES) ?? []
+    let kept: Vec<str> = Vec.with_capacity(entries.len())
+    let purged_ids: Set<u64> = Set.new()
+    let purged_count: u64 = 0u64
+
+    for i in 0u64..entries.len() {
+        let raw = entries[i].clone()
+        if decode_entry(raw) is .Some(e) {
+            if e.tick < cutoff {
+                let _ = purged_ids.insert(e.id)
+                purged_count += 1u64
+            } else {
+                kept.push(raw)
+            }
+        }
+    }
+    ctx.lists.insert(xb_api.own_str(LIST_LOG_ENTRIES), kept)
+
+    if purged_count > 0u64 {
+        let all_keys = ctx.lists.keys_view()
+        let chunk_keys: Vec<str> = []
+        for i in 0u64..all_keys.len() {
+            if all_keys[i].starts_with(CHUNK_KEY_PREFIX) {
+                chunk_keys.push(all_keys[i].clone())
+            }
+        }
+        for k in 0u64..chunk_keys.len() {
+            let ck = chunk_keys[k].clone()
+            if ctx.lists.remove(ck) is .Some(bucket) {
+                let new_bucket: Vec<str> = Vec.with_capacity(bucket.len())
+                for j in 0u64..bucket.len() {
+                    if parse_u64_opt(bucket[j]) is .Some(id) {
+                        if !purged_ids.contains(id) {
+                            new_bucket.push(bucket[j].clone())
+                        }
+                    }
+                }
+                if !new_bucket.is_empty() {
+                    ctx.lists.insert(ck, new_bucket)
+                }
+            }
+        }
+        let _ = add_counter(mut ctx, COUNTER_PURGED, purged_count.cast_signed())
+    }
+    purged_count
+}
+
+/// Formats a single log entry into a concise human-readable line.
+pub fn format_entry_line(e: LogEntry, now_tick: u64) -> str {
+    let age_ticks = if now_tick >= e.tick { now_tick - e.tick } else { 0u64 }
+    let age_secs = age_ticks / TICKS_PER_SEC
+    let rb_tag = if e.rolled_back { " [RB]" } else { "" }
+    let state_info = if is_block_action(e.action) {
+        " (${e.old_state}->${e.new_state})"
+    } else {
+        ""
+    }
+    let detail_part = if e.detail.is_empty() { "" } else { " | ${e.detail}" }
+    xb_api.own_str("§7#${e.id} ${age_secs}s ago §b${e.actor} §e${e.action}§7 @(${e.x},${e.y},${e.z})$state_info$detail_part$rb_tag")
+}
+
+/// Formats a `LookupResult` into a multi-line chat reply.
+pub fn format_lookup_reply(title: str, res: LookupResult, now_tick: u64) -> str {
+    if res.total == 0u64 {
+        return xb_api.own_str("§7[BlockLog] $title — no matching records found.")
+    }
+    let lines: Vec<str> = Vec.with_capacity(res.entries.len() + 1u64)
+    lines.push(xb_api.own_str("§6[BlockLog] $title §7(${res.total} match(es), page ${res.page}/${res.total_pages})"))
+    for i in 0u64..res.entries.len() {
+        lines.push(format_entry_line(res.entries[i], now_tick))
+    }
+    xb_api.own_str(std.text.join(lines, "\n"))
+}

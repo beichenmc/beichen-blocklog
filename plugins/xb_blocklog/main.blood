@@ -1,0 +1,434 @@
+/// Tier-B live-reloadable block/container/entity audit logger, inspector, lookup,
+/// rollback, and restore plugin (`caps: []`).
+///
+/// Built with `--emit dylib --state-type xb_api.HotPluginContext`.
+/// All strings persisted into `HotPluginContext` or emitted as `PluginAction`s
+/// are heap-copied via `xb_api.own_str(...)` so unloading an old `.so` via
+/// `dlclose` never leaves dangling pointers into `.rodata`.
+namespace xb_blocklog
+
+priv fn current_abi_version() -> u32 {
+    xb_api.HOT_ABI_VERSION
+}
+
+@export("xb_plugin_abi_version")
+pub fn abi_version() -> u32 {
+    current_abi_version()
+}
+
+@export("xb_plugin_on_event")
+pub fn on_event(ctx_handle: u64) -> i32 {
+    // Sentinel handle 0 probes the ABI version (Blood --emit dylib roots one @export entry).
+    if ctx_handle == 0u64 {
+        return current_abi_version().cast_signed()
+    }
+    if current_abi_version() != xb_api.HOT_ABI_VERSION {
+        return xb_api.HOT_RET_ALLOW
+    }
+    std.hot.with_box_mut<xb_api.HotPluginContext, i32>(ctx_handle) { mut ctx =>
+        handle_event(mut ctx)
+    }
+}
+
+priv fn floor_coord(v: f64) -> i32 {
+    let i = v.to_i32()
+    if v < i.to_f64() { i - 1 } else { i }
+}
+
+priv fn strip_leading_slashes(s: str) -> str {
+    let n = s.len()
+    let start: u64 = 0u64
+    while start < n && s.byte(start) == 47u8 {
+        start += 1u64
+    }
+    if start == 0u64 { s.clone() } else { s[start..n].trim() }
+}
+
+priv fn parse_f64_opt(s: str) -> Option<f64> {
+    try {
+        .Some(std.num.parse_f64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn send_reply(mut ctx: xb_api.HotPluginContext, msg: str) {
+    let owned = xb_api.own_str(msg)
+    ctx.reply_text = owned.clone()
+    ctx.emit_message(ctx.actor_id, owned)
+}
+
+/// If `raw_cmd` invokes `/co`, `/core`, or `/coreprotect`, returns the trimmed argument tail.
+pub fn match_blocklog_command(raw_cmd: str) -> Option<str> {
+    let clean = strip_leading_slashes(raw_cmd.trim())
+    if clean.is_empty() {
+        return .None
+    }
+    let sp = clean.find(" ") catch { NotFound { .. } => clean.len() }
+    let label = ascii_lower(clean[0u64..sp])
+    if label == "co" || label == "core" || label == "coreprotect" {
+        let rest = if sp < clean.len() { clean[sp + 1u64..clean.len()].trim() } else { "" }
+        return .Some(xb_api.own_str(rest))
+    }
+    .None
+}
+
+priv fn handle_co_command(mut ctx: xb_api.HotPluginContext, args: str) -> i32 {
+    ctx.handled_command = true
+    ctx.cancel_event = true
+
+    if ctx.actor_op_level < MIN_OP_LEVEL {
+        send_reply(mut ctx, "§c[BlockLog] You need operator permission (level 2+) to use /co.")
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    let actor_lower = ascii_lower(ctx.actor_name)
+    let ax = floor_coord(ctx.pos_x)
+    let ay = floor_coord(ctx.pos_y)
+    let az = floor_coord(ctx.pos_z)
+
+    let trimmed = args.trim()
+    let sp = trimmed.find(" ") catch { NotFound { .. } => trimmed.len() }
+    let sub = ascii_lower(trimmed[0u64..sp])
+    let rest = if sp < trimmed.len() { trimmed[sp + 1u64..trimmed.len()].trim() } else { "" }
+
+    if sub.is_empty() || sub == "help" || sub == "h" {
+        let help = "§6[BlockLog] Commands:\n§e/co inspect|i §7- Toggle block inspector\n§e/co lookup|l <params> §7- Query logs (u: t: r: a: b: p:)\n§e/co rollback|rb <params> [#preview] §7- Revert block edits\n§e/co restore|rs <params> [#preview] §7- Re-apply reverted edits\n§e/co undo §7- Reverse your last rollback/restore\n§e/co near [r] §7- Lookup nearby changes (default r=5)\n§e/co purge t:<dur> §7- Remove logs older than duration\n§e/co teleport|tp <x> <y> <z> §7- Teleport to coordinates\n§e/co status | version | reload | help"
+        send_reply(mut ctx, help)
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    if sub == "inspect" || sub == "i" {
+        let next = !is_inspecting(ctx, actor_lower)
+        set_inspecting(mut ctx, actor_lower, next)
+        let state_label = if next { "enabled" } else { "disabled" }
+        send_reply(mut ctx, "§6[BlockLog] §fInspector mode §e$state_label§f.")
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    if sub == "lookup" || sub == "l" {
+        match parse_query(rest, ax, ay, az, MASK_ALL) {
+            .Err { message } => {
+                ctx.reply_text = xb_api.own_str("§c[BlockLog] $message")
+            },
+            .Ok { query } => {
+                let res = execute_lookup(ctx, query, DEFAULT_PAGE_SIZE)
+                ctx.reply_text = xb_api.own_str(format_lookup_reply("Lookup", res, ctx.tick))
+            },
+        }
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    if sub == "rollback" || sub == "rb" {
+        match parse_query(rest, ax, ay, az, MASK_BLOCKS) {
+            .Err { message } => send_reply(mut ctx, "§c[BlockLog] $message"),
+            .Ok { query } => {
+                let res = execute_rollback(mut ctx, query, actor_lower)
+                send_reply(mut ctx, "§6[BlockLog] §f${res.summary}")
+            },
+        }
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    if sub == "restore" || sub == "rs" {
+        match parse_query(rest, ax, ay, az, MASK_BLOCKS) {
+            .Err { message } => send_reply(mut ctx, "§c[BlockLog] $message"),
+            .Ok { query } => {
+                let res = execute_restore(mut ctx, query, actor_lower)
+                send_reply(mut ctx, "§6[BlockLog] §f${res.summary}")
+            },
+        }
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    if sub == "undo" {
+        let res = execute_undo(mut ctx, actor_lower)
+        send_reply(mut ctx, "§6[BlockLog] §f${res.summary}")
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    if sub == "near" {
+        let r: i32 = 5
+        if !rest.is_empty() {
+            let .Some(parsed) = parse_i32_opt(rest) else {
+                send_reply(mut ctx, "§c[BlockLog] Invalid radius: $rest")
+                return xb_api.HOT_RET_CANCEL
+            }
+            if parsed < 1 || parsed > MAX_RADIUS_CLAMP {
+                send_reply(mut ctx, "§c[BlockLog] Radius must be between 1 and $MAX_RADIUS_CLAMP.")
+                return xb_api.HOT_RET_CANCEL
+            }
+            r = parsed
+        }
+        let q = BlockQuery {
+            user: .None,
+            time_ticks: .None,
+            has_radius: true,
+            center_x: ax,
+            center_y: ay,
+            center_z: az,
+            radius: r,
+            exact_block: false,
+            action_mask: MASK_INSPECT,
+            explicit_action: false,
+            block_state: .None,
+            preview: false,
+            page: 1u64,
+            global: false,
+        }
+        let res = execute_lookup(ctx, q, DEFAULT_PAGE_SIZE)
+        send_reply(mut ctx, format_lookup_reply("Near (r=$r)", res, ctx.tick))
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    if sub == "purge" {
+        let lower_rest = ascii_lower(rest)
+        if !lower_rest.starts_with("t:") && !lower_rest.starts_with("time:") {
+            send_reply(mut ctx, "§c[BlockLog] Usage: /co purge t:<duration> (e.g. t:5m, t:2h, t:1d)")
+            return xb_api.HOT_RET_CANCEL
+        }
+        let colon = lower_rest.find(":") catch { NotFound { .. } => 0u64 }
+        let val = rest[colon + 1u64..rest.len()].trim()
+        let .Some(dur_ticks) = parse_duration_ticks(val) else {
+            send_reply(mut ctx, "§c[BlockLog] Invalid purge duration: $val")
+            return xb_api.HOT_RET_CANCEL
+        }
+        let purged = execute_purge(mut ctx, dur_ticks)
+        send_reply(mut ctx, "§6[BlockLog] §fPurged $purged log entry/entries older than $val.")
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    if sub == "status" {
+        let entries = entry_count(ctx)
+        let chunks = chunk_bucket_count(ctx)
+        let evicted = ctx.counters.lookup(COUNTER_EVICTED) ?? 0i64
+        let purged = ctx.counters.lookup(COUNTER_PURGED) ?? 0i64
+        let rollbacks = ctx.counters.lookup(COUNTER_ROLLBACKS) ?? 0i64
+        let restores = ctx.counters.lookup(COUNTER_RESTORES) ?? 0i64
+        send_reply(mut ctx, "§6[BlockLog] §f$PLUGIN_VERSION_LABEL | entries=$entries/$MAX_LOG_ENTRIES chunks=$chunks evicted=$evicted purged=$purged rollbacks=$rollbacks restores=$restores reloads=${ctx.reload_count} events=${ctx.events_handled}")
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    if sub == "version" {
+        send_reply(mut ctx, "§6[BlockLog] §fxb_blocklog $PLUGIN_VERSION_LABEL (ABI 0x58420002)")
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    if sub == "reload" {
+        ensure_defaults(mut ctx)
+        let entries = entry_count(ctx)
+        let chunks = chunk_bucket_count(ctx)
+        send_reply(mut ctx, "§6[BlockLog] §fState verified (entries=$entries, chunks=$chunks).")
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    if sub == "teleport" || sub == "tp" {
+        let parts = rest.split(" ")
+        let coords: Vec<f64> = []
+        for i in 0u64..parts.len() {
+            let p = parts[i].trim()
+            if !p.is_empty() {
+                let .Some(v) = parse_f64_opt(p) else {
+                    send_reply(mut ctx, "§c[BlockLog] Invalid coordinate: $p")
+                    return xb_api.HOT_RET_CANCEL
+                }
+                coords.push(v)
+            }
+        }
+        if coords.len() != 3u64 {
+            send_reply(mut ctx, "§c[BlockLog] Usage: /co tp <x> <y> <z>")
+            return xb_api.HOT_RET_CANCEL
+        }
+        ctx.emit_teleport(ctx.actor_id, coords[0], coords[1], coords[2], 0.0f32, 0.0f32)
+        send_reply(mut ctx, "§6[BlockLog] §fTeleporting to (${coords[0]}, ${coords[1]}, ${coords[2]}).")
+        return xb_api.HOT_RET_CANCEL
+    }
+
+    send_reply(mut ctx, "§c[BlockLog] Unknown subcommand '$sub'. Use /co help.")
+    xb_api.HOT_RET_CANCEL
+}
+
+/// Pure, deterministic event handler shared by `on_event` and tests.
+pub fn handle_event(mut ctx: xb_api.HotPluginContext) -> i32 {
+    ctx.events_handled += 1u64
+
+    if ctx.event_kind == xb_api.HOT_EVENT_LOAD || ctx.event_kind == xb_api.HOT_EVENT_RELOAD {
+        ensure_defaults(mut ctx)
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_UNLOAD {
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_BLOCK_BREAK {
+        let _ = append_entry(
+            mut ctx,
+            ctx.tick,
+            ACTION_BREAK,
+            ctx.actor_name,
+            ctx.block_x,
+            ctx.block_y,
+            ctx.block_z,
+            ctx.block_state_id,
+            0u32,
+            ctx.text_arg,
+        )
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_BLOCK_PLACE {
+        let _ = append_entry(
+            mut ctx,
+            ctx.tick,
+            ACTION_PLACE,
+            ctx.actor_name,
+            ctx.block_x,
+            ctx.block_y,
+            ctx.block_z,
+            0u32,
+            ctx.block_state_id,
+            ctx.text_arg,
+        )
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_INTERACT {
+        let actor_lower = ascii_lower(ctx.actor_name)
+        if is_inspecting(ctx, actor_lower) {
+            let q = inspect_query_at(ctx.block_x, ctx.block_y, ctx.block_z)
+            let res = execute_lookup(ctx, q, DEFAULT_PAGE_SIZE)
+            let title = "Block (${ctx.block_x},${ctx.block_y},${ctx.block_z})"
+            send_reply(mut ctx, format_lookup_reply(title, res, ctx.tick))
+            ctx.cancel_event = true
+            ctx.cancel_reason = xb_api.own_str("inspector")
+            return xb_api.HOT_RET_CANCEL
+        }
+        let _ = append_entry(
+            mut ctx,
+            ctx.tick,
+            ACTION_INTERACT,
+            ctx.actor_name,
+            ctx.block_x,
+            ctx.block_y,
+            ctx.block_z,
+            ctx.block_state_id,
+            ctx.block_state_id,
+            ctx.text_arg,
+        )
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_CONTAINER_CLICK {
+        let detail = if ctx.text_arg.is_empty() {
+            "slot=${ctx.int_arg}"
+        } else {
+            "slot=${ctx.int_arg} ${ctx.text_arg}"
+        }
+        let _ = append_entry(
+            mut ctx,
+            ctx.tick,
+            ACTION_CONTAINER,
+            ctx.actor_name,
+            ctx.block_x,
+            ctx.block_y,
+            ctx.block_z,
+            ctx.block_state_id,
+            0u32,
+            detail,
+        )
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_ENTITY_KILL {
+        let detail = if ctx.text_arg.is_empty() {
+            ctx.target_name.clone()
+        } else if ctx.target_name.is_empty() {
+            ctx.text_arg.clone()
+        } else {
+            "${ctx.target_name} (${ctx.text_arg})"
+        }
+        let _ = append_entry(
+            mut ctx,
+            ctx.tick,
+            ACTION_KILL,
+            ctx.actor_name,
+            floor_coord(ctx.pos_x),
+            floor_coord(ctx.pos_y),
+            floor_coord(ctx.pos_z),
+            0u32,
+            0u32,
+            detail,
+        )
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_CHAT {
+        let _ = append_entry(
+            mut ctx,
+            ctx.tick,
+            ACTION_CHAT,
+            ctx.actor_name,
+            floor_coord(ctx.pos_x),
+            floor_coord(ctx.pos_y),
+            floor_coord(ctx.pos_z),
+            0u32,
+            0u32,
+            ctx.text_arg,
+        )
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_JOIN {
+        let _ = append_entry(
+            mut ctx,
+            ctx.tick,
+            ACTION_SESSION,
+            ctx.actor_name,
+            floor_coord(ctx.pos_x),
+            floor_coord(ctx.pos_y),
+            floor_coord(ctx.pos_z),
+            0u32,
+            0u32,
+            "join",
+        )
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_PLAYER_QUIT {
+        let _ = append_entry(
+            mut ctx,
+            ctx.tick,
+            ACTION_SESSION,
+            ctx.actor_name,
+            floor_coord(ctx.pos_x),
+            floor_coord(ctx.pos_y),
+            floor_coord(ctx.pos_z),
+            0u32,
+            0u32,
+            "quit",
+        )
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    if ctx.event_kind == xb_api.HOT_EVENT_COMMAND {
+        if match_blocklog_command(ctx.text_arg) is .Some(args) {
+            return handle_co_command(mut ctx, args)
+        }
+        let _ = append_entry(
+            mut ctx,
+            ctx.tick,
+            ACTION_CMD,
+            ctx.actor_name,
+            floor_coord(ctx.pos_x),
+            floor_coord(ctx.pos_y),
+            floor_coord(ctx.pos_z),
+            0u32,
+            0u32,
+            ctx.text_arg,
+        )
+        return xb_api.HOT_RET_ALLOW
+    }
+
+    xb_api.HOT_RET_ALLOW
+}

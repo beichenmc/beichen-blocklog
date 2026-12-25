@@ -1,0 +1,1085 @@
+/// Tier-B hot-reload plugin ABI (`--emit dylib --state-type xb_api.HotPluginContext`).
+///
+/// The host allocates one `HotPluginContext` per loaded Tier-B plugin in the host's
+/// exported runtime heap (`std.hot.box_new<HotPluginContext>`) and passes its `u64`
+/// handle to `@export("xb_plugin_on_event")`. State survives live `/xreload` swaps
+/// with zero serialization and zero WebAssembly overhead.
+namespace xb_api
+
+/// Non-colliding magic ABI version (`"XB\0\2"` = 0x58420002).
+/// Intentionally disjoint from `HOT_RET_ALLOW` (0), `HOT_RET_CANCEL` (1), and negative errors.
+pub const HOT_ABI_VERSION: u32 = 0x5842_0002u32
+
+/// Legacy v1 ABI version (`"XB\0\1"` = 0x58420001), retained for mismatch rejection tests.
+pub const HOT_ABI_VERSION_V1: u32 = 0x5842_0001u32
+
+/// Schema-probing ABI version (`"XB\1\2"` = 0x58420102).
+/// Plugins returning this for `HOT_PROBE_ABI_VERSION` support 64-bit `ABI_SCHEMA_HASH`
+/// sentinel probes (`ctx_handle == 1, 2, 3`) before touching any `HotPluginContext` box.
+pub const HOT_ABI_VERSION_SCHEMA: u32 = 0x5842_0102u32
+
+/// Sentinel `ctx_handle` values for ABI version & 64-bit `ABI_SCHEMA_HASH` probing.
+/// Hosts pass these BEFORE dereferencing any `HotPluginContext` box.
+pub const HOT_PROBE_ABI_VERSION: u64 = 0u64
+pub const HOT_PROBE_SCHEMA_LO: u64 = 1u64
+pub const HOT_PROBE_SCHEMA_MID: u64 = 2u64
+pub const HOT_PROBE_SCHEMA_HI: u64 = 3u64
+
+// Event kind discriminants passed in `HotPluginContext.event_kind`.
+pub const HOT_EVENT_LOAD: u32 = 0u32
+pub const HOT_EVENT_RELOAD: u32 = 1u32
+pub const HOT_EVENT_UNLOAD: u32 = 2u32
+pub const HOT_EVENT_TICK: u32 = 3u32
+pub const HOT_EVENT_PLAYER_JOIN: u32 = 4u32
+pub const HOT_EVENT_PLAYER_QUIT: u32 = 5u32
+pub const HOT_EVENT_PLAYER_CHAT: u32 = 6u32
+pub const HOT_EVENT_PLAYER_MOVE: u32 = 7u32
+pub const HOT_EVENT_COMMAND: u32 = 8u32
+pub const HOT_EVENT_TASK: u32 = 9u32
+pub const HOT_EVENT_BLOCK_BREAK: u32 = 10u32
+pub const HOT_EVENT_BLOCK_PLACE: u32 = 11u32
+pub const HOT_EVENT_PLAYER_INTERACT: u32 = 12u32
+pub const HOT_EVENT_PLAYER_DAMAGE: u32 = 13u32
+pub const HOT_EVENT_PLAYER_DEATH: u32 = 14u32
+pub const HOT_EVENT_PLAYER_RESPAWN: u32 = 15u32
+pub const HOT_EVENT_ANVIL_RENAME: u32 = 16u32
+pub const HOT_EVENT_TAB_COMPLETE: u32 = 17u32
+pub const HOT_EVENT_PLUGIN_MESSAGE: u32 = 18u32
+pub const HOT_EVENT_CONTAINER_OPEN: u32 = 19u32
+pub const HOT_EVENT_CONTAINER_CLICK: u32 = 20u32
+pub const HOT_EVENT_PERM_CHECK: u32 = 21u32
+pub const HOT_EVENT_CHAT_FORMAT: u32 = 22u32
+pub const HOT_EVENT_SERVER_START: u32 = 23u32
+pub const HOT_EVENT_ENTITY_KILL: u32 = 24u32
+pub const HOT_EVENT_CONTAINER_CLOSE: u32 = 25u32
+pub const HOT_EVENT_ENTITY_INTERACT: u32 = 26u32
+pub const HOT_EVENT_MOB_DAMAGE: u32 = 27u32
+pub const HOT_EVENT_ITEM_CRAFT: u32 = 28u32
+pub const HOT_EVENT_ITEM_CONSUME: u32 = 29u32
+pub const HOT_EVENT_VILLAGER_TRADE: u32 = 30u32
+// Pure-Blood Modding SDK lifecycle, content, payload, and health events (strictly additive).
+pub const HOT_EVENT_MOD_REGISTER: u32 = 31u32
+pub const HOT_EVENT_MOD_FROZEN: u32 = 32u32
+pub const HOT_EVENT_MOD_ITEM_USE: u32 = 33u32
+pub const HOT_EVENT_MOD_ITEM_ATTACK: u32 = 34u32
+pub const HOT_EVENT_MOD_BLOCK_PLACE: u32 = 35u32
+pub const HOT_EVENT_MOD_BLOCK_BREAK: u32 = 36u32
+pub const HOT_EVENT_MOD_BLOCK_INTERACT: u32 = 37u32
+pub const HOT_EVENT_MOD_ENTITY_INTERACT: u32 = 38u32
+pub const HOT_EVENT_MOD_PAYLOAD: u32 = 39u32
+pub const HOT_EVENT_HEALTH_CHECK: u32 = 40u32
+
+// Return codes from `@export("xb_plugin_on_event")`.
+pub const HOT_RET_ALLOW: i32 = 0i32
+pub const HOT_RET_CANCEL: i32 = 1i32
+pub const HOT_RET_ERROR: i32 = -2i32
+pub const HOT_RET_TRAP_BASE: i32 = -100i32
+
+// Permission check output sentinel values stored in `HotPluginContext.perm_result`.
+pub const PERM_UNSET: i8 = -1i8
+pub const PERM_DENY: i8 = 0i8
+pub const PERM_ALLOW: i8 = 1i8
+
+// BossBar colors (MC 26.4 protocol ordinals).
+pub const BOSSBAR_COLOR_PINK: u8 = 0u8
+pub const BOSSBAR_COLOR_BLUE: u8 = 1u8
+pub const BOSSBAR_COLOR_RED: u8 = 2u8
+pub const BOSSBAR_COLOR_GREEN: u8 = 3u8
+pub const BOSSBAR_COLOR_YELLOW: u8 = 4u8
+pub const BOSSBAR_COLOR_PURPLE: u8 = 5u8
+pub const BOSSBAR_COLOR_WHITE: u8 = 6u8
+
+// BossBar overlay styles.
+pub const BOSSBAR_STYLE_PROGRESS: u8 = 0u8
+pub const BOSSBAR_STYLE_NOTCHED_6: u8 = 1u8
+pub const BOSSBAR_STYLE_NOTCHED_10: u8 = 2u8
+pub const BOSSBAR_STYLE_NOTCHED_12: u8 = 3u8
+pub const BOSSBAR_STYLE_NOTCHED_20: u8 = 4u8
+
+// Scoreboard team nametag visibility modes.
+pub const NAMETAG_ALWAYS: u8 = 0u8
+pub const NAMETAG_NEVER: u8 = 1u8
+pub const NAMETAG_HIDE_FOR_OTHER_TEAMS: u8 = 2u8
+pub const NAMETAG_HIDE_FOR_OWN_TEAM: u8 = 3u8
+
+// Display entity billboard constraint modes.
+pub const BILLBOARD_FIXED: u8 = 0u8
+pub const BILLBOARD_VERTICAL: u8 = 1u8
+pub const BILLBOARD_HORIZONTAL: u8 = 2u8
+pub const BILLBOARD_CENTER: u8 = 3u8
+
+/// Canonical ABI layout signature covering `HOT_ABI_VERSION`, all `HotPluginContext`
+/// fields in exact order, all `HOT_EVENT_*` IDs, all `PluginAction` variants, and
+/// the declarative modding SDK struct definitions.
+pub const ABI_SCHEMA_CANONICAL: str = "abi=0x58420002;ctx={abi_version:u32,plugin_name:str,reload_count:u64,events_handled:u64,event_kind:u32,tick:u64,players_online:u64,actor_id:u64,actor_name:str,actor_uuid:str,target_id:u64,target_name:str,text_arg:str,pos_x:f64,pos_y:f64,pos_z:f64,block_x:i32,block_y:i32,block_z:i32,block_state_id:u32,int_arg:i64,float_arg:f64,channel:str,payload:Vec<u8>,meta_prefix:str,meta_suffix:str,meta_chat_color:str,actor_op_level:u8,actor_gamemode:u8,actor_health:f32,actor_inventory_snap:str,online_players:Vec<str>,menu_id:str,click_button:i32,click_mode:i32,entity_id:i32,entity_kind:str,world_name:str,cancel_event:bool,cancel_reason:str,perm_result:i8,reply_text:str,suggestions:Vec<str>,handled_command:bool,actions:Vec<PluginAction>,counters:Map<str,i64>,flags:Map<str,bool>,kv:Map<str,str>,persisted_data:Map<str,str>,scores:Map<str,i64>,lists:Map<str,Vec<str>>,blobs:Map<str,Vec<u8>>,arena_round:u64,arena_ticks_left:u64,arena_tagger_id:u64,arena_players:Vec<u64>,post_hit_hp:f32};events={HOT_EVENT_LOAD=0,HOT_EVENT_RELOAD=1,HOT_EVENT_UNLOAD=2,HOT_EVENT_TICK=3,HOT_EVENT_PLAYER_JOIN=4,HOT_EVENT_PLAYER_QUIT=5,HOT_EVENT_PLAYER_CHAT=6,HOT_EVENT_PLAYER_MOVE=7,HOT_EVENT_COMMAND=8,HOT_EVENT_TASK=9,HOT_EVENT_BLOCK_BREAK=10,HOT_EVENT_BLOCK_PLACE=11,HOT_EVENT_PLAYER_INTERACT=12,HOT_EVENT_PLAYER_DAMAGE=13,HOT_EVENT_PLAYER_DEATH=14,HOT_EVENT_PLAYER_RESPAWN=15,HOT_EVENT_ANVIL_RENAME=16,HOT_EVENT_TAB_COMPLETE=17,HOT_EVENT_PLUGIN_MESSAGE=18,HOT_EVENT_CONTAINER_OPEN=19,HOT_EVENT_CONTAINER_CLICK=20,HOT_EVENT_PERM_CHECK=21,HOT_EVENT_CHAT_FORMAT=22,HOT_EVENT_SERVER_START=23,HOT_EVENT_ENTITY_KILL=24,HOT_EVENT_CONTAINER_CLOSE=25,HOT_EVENT_ENTITY_INTERACT=26,HOT_EVENT_MOB_DAMAGE=27,HOT_EVENT_ITEM_CRAFT=28,HOT_EVENT_ITEM_CONSUME=29,HOT_EVENT_VILLAGER_TRADE=30,HOT_EVENT_MOD_REGISTER=31,HOT_EVENT_MOD_FROZEN=32,HOT_EVENT_MOD_ITEM_USE=33,HOT_EVENT_MOD_ITEM_ATTACK=34,HOT_EVENT_MOD_BLOCK_PLACE=35,HOT_EVENT_MOD_BLOCK_BREAK=36,HOT_EVENT_MOD_BLOCK_INTERACT=37,HOT_EVENT_MOD_ENTITY_INTERACT=38,HOT_EVENT_MOD_PAYLOAD=39,HOT_EVENT_HEALTH_CHECK=40};actions={Broadcast{text:str},SendMessage{target:u64,text:str},SetBlock{x:i32,y:i32,z:i32,state_id:u32},SetScore{objective:str,player:str,value:i64},AddScore{objective:str,player:str,delta:i64},Kick{target:u64,reason:str},ScheduleAfter{delay_ticks:u64,tag:str},Teleport{target:u64,x:f64,y:f64,z:f64,yaw:f32,pitch:f32},SetGamemode{target:u64,gamemode:u8},SetHealth{target:u64,health:f32,food:i32},GiveItem{target:u64,item_name:str,count:u8},ClearInventory{target:u64},RestoreInventory{target:u64,serialized:str},SetWorldBorder{size:f64,center_x:f64,center_z:f64,lerp_ticks:u64},SendActionBar{target:u64,text:str},SendTitle{target:u64,title:str,subtitle:str},SendPluginMessage{target:u64,channel:str,payload:Vec<u8>},SetVanished{target:u64,vanished:bool,see_level:u8},RunConsoleCommand{command:str},SetPermissionNode{subject:str,node:str,allowed:bool},SetPlayerMeta{target_name:str,prefix:str,suffix:str},SetChatColor{target_name:str,color_code:str},MountSeat{target:u64,x:f64,y:f64,z:f64,pose:u8},DismountSeat{target:u64},LogTelemetry{stream:str,json_line:str},SavePluginData{plugin_name:str,key:str,value:str},DeletePluginData{plugin_name:str,key:str},OpenChestMenu{target:u64,menu_id:str,title:str,rows:u8},SetMenuSlot{target:u64,menu_id:str,slot:u8,item_name:str,count:u8,display_name:str,lore:str},CloseMenu{target:u64},SetTabHeaderFooter{target:u64,header:str,footer:str},SetBossBar{target:u64,bar_id:str,title:str,progress:f32,color:u8,style:u8},RemoveBossBar{target:u64,bar_id:str},SetSidebarLines{target:u64,title:str,lines:Vec<str>},SetTeamMeta{team_name:str,display_name:str,prefix:str,suffix:str,color:u8,nametag_vis:u8,members:Vec<str>},SpawnDisplayEntity{entity_key:str,entity_kind:str,world:str,x:f64,y:f64,z:f64,yaw:f32,pitch:f32,text:str,scale:f32,billboard:u8,glowing:bool},UpdateDisplayEntity{entity_key:str,x:f64,y:f64,z:f64,yaw:f32,pitch:f32,text:str,scale:f32,billboard:u8,glowing:bool},RemoveDisplayEntity{entity_key:str},CreateWorld{name:str,env:str,generator:str,seed:i64},UnloadWorld{name:str},SetWorldGamerule{world:str,rule:str,value:str},SetWorldTimeWeather{world:str,day_time:i64,weather:str,duration_ticks:i32},TeleportWorld{target:u64,world:str,x:f64,y:f64,z:f64,yaw:f32,pitch:f32},HttpPostJson{tag:str,url:str,json_body:str,auth_header:str},SuppressDeathDrops{target:u64},PlaceContainerLoot{world:str,x:i32,y:i32,z:i32,items_spec:str},TransferPlayerDeathLoot{target:u64,x:i32,y:i32,z:i32},SetViewerProfileMask{viewer:u64,target_uuid:str,display_name:str,skin_value:str,skin_signature:str},ClearViewerProfileMask{viewer:u64,target_uuid:str},PlaceStructure{world:str,structure_id:str,x:i32,y:i32,z:i32,rotation:str},RegenRegion{world:str,x1:i32,y1:i32,z1:i32,x2:i32,y2:i32,z2:i32,seed_or_fill:str},ModRegisterItem{def:CustomItemDef},ModRegisterRecipe{def:CustomRecipeDef},ModRegisterBlock{def:CustomBlockDef},ModRegisterEntity{def:CustomEntityDef},ModRegisterSyncedEntry{def:SyncedRegEntryDef},ModRegisterChannel{channel:str},GiveCustomItem{target:u64,custom_item_id:str,count:u8},PlaceCustomBlock{world:str,x:i32,y:i32,z:i32,custom_block_id:str},RemoveCustomBlock{world:str,x:i32,y:i32,z:i32},SpawnCustomEntity{entity_key:str,custom_entity_id:str,world:str,x:f64,y:f64,z:f64,yaw:f32,pitch:f32},SendModPayload{target:u64,mod_id:str,msg_type:str,format:u8,body:Vec<u8>},PushResourcePack{target:u64,url:str,sha1_hex:str,forced:bool,prompt:str}};mod_types={CustomItemDef{id:str,base_material:str,display_name:str,lore:Vec<str>,item_model:str,custom_model_data:i32,max_stack_size:u8,max_damage:u16,attack_damage:f32,attack_speed:f32,mining_speed:f32,tool_tier:str,consumable_nutrition:i32,consumable_saturation:f32,equippable_slot:str,enchantment_glint:bool,custom_data_snbt:str},CustomRecipeDef{id:str,kind:str,pattern:Vec<str>,ingredients:Vec<str>,result_item:str,result_count:u8,experience:f32,cooking_ticks:u32},CustomBlockDef{id:str,display_name:str,hardness:f32,blast_resistance:f32,required_tool:str,light_level:u8,sound_group:str,loot_item:str,backing_kind:str,backing_vanilla_block:str,display_model:str,tick_interval:u32},CustomEntityDef{id:str,display_name:str,base_vanilla_entity:str,max_health:f32,movement_speed:f32,attack_damage:f32,ai_profile:str,loot_item:str,scale:f32,glowing:bool,display_model:str},SyncedRegEntryDef{registry_id:str,entry_id:str,snbt:str}}"
+
+/// Precomputed 64-bit FNV-1a hash of `ABI_SCHEMA_CANONICAL`.
+/// Verified for exact equality in unit tests.
+pub const ABI_SCHEMA_HASH: u64 = 0x93C4A7457C255BC0u64
+
+/// Computes the deterministic 64-bit FNV-1a hash of `canonical`.
+@overflow(wrap)
+pub fn compute_abi_schema_hash(canonical: str) -> u64 {
+    let hash: u64 = 0xCBF29CE484222325u64
+    for i in 0..canonical.len() {
+        hash = (hash ^ canonical.byte(i).to_u64()) * 0x00000100000001B3u64
+    }
+    hash
+}
+
+fn hex_digit_lower(nibble: u8) -> u8 {
+    let zero: u8 = '0'
+    let a: u8 = 'a'
+    if nibble < 10u8 {
+        zero + nibble
+    } else {
+        a + (nibble - 10u8)
+    }
+}
+
+fn parse_hex_nibble(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' {
+        let zero: u8 = '0'
+        .Some(b - zero)
+    } else if b >= 'a' && b <= 'f' {
+        let a: u8 = 'a'
+        .Some(10u8 + (b - a))
+    } else if b >= 'A' && b <= 'F' {
+        let cap_a: u8 = 'A'
+        .Some(10u8 + (b - cap_a))
+    } else {
+        .None
+    }
+}
+
+/// Formats a 64-bit schema hash as a lowercase 16-character hexadecimal string.
+pub fn format_schema_hash_hex(hash: u64) -> str {
+    let b = std.bytes.Bytes.with_capacity(16u64)
+    for i in 0..16u64 {
+        let shift = (15u64 - i) * 4u64
+        let nibble = ((hash >> shift) & 0xFu64).to_u8()
+        b.push_byte(hex_digit_lower(nibble))
+    }
+    b.into_str_lossy()
+}
+
+/// Parses a 16-character hexadecimal schema hash (accepts optional `"0x"` / `"0X"` prefix).
+pub fn parse_schema_hash_hex(hex: str) -> Option<u64> {
+    let start: u64 = if hex.starts_with("0x") || hex.starts_with("0X") {
+        2u64
+    } else {
+        0u64
+    }
+    if hex.len() - start != 16u64 {
+        return .None
+    }
+    let acc: u64 = 0u64
+    for i in start..hex.len() {
+        let .Some(nib) = parse_hex_nibble(hex.byte(i)) else {
+            return .None
+        }
+        acc = (acc << 4u64) | nib.to_u64()
+    }
+    .Some(acc)
+}
+
+/// Handles ABI version and 64-bit schema hash sentinel probes for a given `schema_hash`.
+pub fn handle_abi_probes_with_hash(ctx_handle: u64, schema_hash: u64) -> Option<i32> {
+    if ctx_handle == HOT_PROBE_ABI_VERSION {
+        .Some(HOT_ABI_VERSION_SCHEMA.cast_signed())
+    } else if ctx_handle == HOT_PROBE_SCHEMA_LO {
+        .Some((schema_hash & 0x7FFF_FFFFu64).to_i32())
+    } else if ctx_handle == HOT_PROBE_SCHEMA_MID {
+        .Some(((schema_hash >> 31u64) & 0x7FFF_FFFFu64).to_i32())
+    } else if ctx_handle == HOT_PROBE_SCHEMA_HI {
+        .Some(((schema_hash >> 62u64) & 0x3u64).to_i32())
+    } else {
+        .None
+    }
+}
+
+/// Handles ABI version and 64-bit `ABI_SCHEMA_HASH` sentinel probes before touching a context box.
+pub fn handle_abi_probes(ctx_handle: u64) -> Option<i32> {
+    handle_abi_probes_with_hash(ctx_handle, ABI_SCHEMA_HASH)
+}
+
+/// Reconstructs a 64-bit `ABI_SCHEMA_HASH` from the three signed 31/31/2-bit probe responses.
+pub fn reconstruct_schema_hash(lo: i32, mid: i32, hi: i32) -> Option<u64> {
+    if lo < 0i32 || mid < 0i32 || hi < 0i32 || hi > 3i32 {
+        return .None
+    }
+    .Some(lo.to_u64() | (mid.to_u64() << 31u64) | (hi.to_u64() << 62u64))
+}
+
+/// Live typed plugin state + per-event input/output envelope shared between
+/// the `--export-rt` host and `--emit dylib` Tier-B plugins via `std.hot`.
+///
+/// IMPORTANT `.rodata` SAFETY RULE FOR TIER-B PLUGINS:
+/// Always wrap string literals stored into `kv`, `scores`, `counters`, `flags`,
+/// `lists`, `blobs`, `cancel_reason`, `reply_text`, `suggestions`, or `actions`
+/// with `xb_api.own_str(...)` / `xb_api.own_bytes(...)` so unloading an old `.so`
+/// via `dlclose` never leaves dangling pointers to the unloaded image.
+pub struct HotPluginContext {
+    pub abi_version: u32,
+    pub plugin_name: str,
+    pub reload_count: u64,
+    pub events_handled: u64,
+
+    // Per-event inputs populated by the host before calling `xb_plugin_on_event`:
+    pub event_kind: u32,
+    pub tick: u64,
+    pub players_online: u64,
+    pub actor_id: u64,
+    pub actor_name: str,
+    pub actor_uuid: str,
+    pub target_id: u64,
+    pub target_name: str,
+    pub text_arg: str,
+    pub pos_x: f64,
+    pub pos_y: f64,
+    pub pos_z: f64,
+    pub block_x: i32,
+    pub block_y: i32,
+    pub block_z: i32,
+    pub block_state_id: u32,
+    pub int_arg: i64,
+    pub float_arg: f64,
+    pub channel: str,
+    pub payload: Vec<u8>,
+    pub meta_prefix: str,
+    pub meta_suffix: str,
+    pub meta_chat_color: str,
+    pub actor_op_level: u8,
+    pub actor_gamemode: u8,
+    pub actor_health: f32,
+    pub actor_inventory_snap: str,
+    pub online_players: Vec<str>,
+    pub menu_id: str,
+    pub click_button: i32,
+    pub click_mode: i32,
+    pub entity_id: i32,
+    pub entity_kind: str,
+    pub world_name: str,
+
+    // Per-event outputs inspected and cleared by the host after each call:
+    pub cancel_event: bool,
+    pub cancel_reason: str,
+    pub perm_result: i8,
+    pub reply_text: str,
+    pub suggestions: Vec<str>,
+    pub handled_command: bool,
+    pub actions: Vec<PluginAction>,
+
+    // Persistent plugin-owned state preserved verbatim across live `/xreload`:
+    pub counters: Map<str, i64>,
+    pub flags: Map<str, bool>,
+    pub kv: Map<str, str>,
+    pub persisted_data: Map<str, str>,
+    pub scores: Map<str, i64>,
+    pub lists: Map<str, Vec<str>>,
+    pub blobs: Map<str, Vec<u8>>,
+    pub arena_round: u64,
+    pub arena_ticks_left: u64,
+    pub arena_tagger_id: u64,
+    pub arena_players: Vec<u64>,
+    // Additive v3 per-event field for post-hit entity HP (HOT_EVENT_MOB_DAMAGE).
+    pub post_hit_hp: f32,
+}
+
+pub fn HotPluginContext.new(plugin_name: str) -> HotPluginContext {
+    HotPluginContext {
+        abi_version: HOT_ABI_VERSION,
+        plugin_name: own_str(plugin_name),
+        reload_count: 0,
+        events_handled: 0,
+        event_kind: HOT_EVENT_LOAD,
+        tick: 0,
+        players_online: 0,
+        actor_id: 0,
+        actor_name: "",
+        actor_uuid: "",
+        target_id: 0,
+        target_name: "",
+        text_arg: "",
+        pos_x: 0.0,
+        pos_y: 0.0,
+        pos_z: 0.0,
+        block_x: 0,
+        block_y: 0,
+        block_z: 0,
+        block_state_id: 0u32,
+        int_arg: 0i64,
+        float_arg: 0.0,
+        channel: "",
+        payload: [],
+        meta_prefix: "",
+        meta_suffix: "",
+        meta_chat_color: "",
+        actor_op_level: 0u8,
+        actor_gamemode: 0u8,
+        actor_health: 20.0f32,
+        actor_inventory_snap: "",
+        online_players: [],
+        menu_id: "",
+        click_button: 0,
+        click_mode: 0,
+        entity_id: 0,
+        entity_kind: "",
+        world_name: "world",
+        cancel_event: false,
+        cancel_reason: "",
+        perm_result: PERM_UNSET,
+        reply_text: "",
+        suggestions: [],
+        handled_command: false,
+        actions: Vec.with_capacity(16),
+        counters: Map.new(),
+        flags: Map.new(),
+        kv: Map.new(),
+        persisted_data: Map.new(),
+        scores: Map.new(),
+        lists: Map.new(),
+        blobs: Map.new(),
+        arena_round: 1,
+        arena_ticks_left: 0,
+        arena_tagger_id: 0,
+        arena_players: Vec.with_capacity(16),
+        post_hit_hp: 0.0f32,
+    }
+}
+
+/// Resets per-event input/output fields before dispatching the next event.
+pub fn HotPluginContext.prepare_event(
+    mut ctx: HotPluginContext,
+    event_kind: u32,
+    tick: u64,
+    players_online: u64,
+) {
+    ctx.event_kind = event_kind
+    ctx.tick = tick
+    ctx.players_online = players_online
+    ctx.actor_id = 0
+    ctx.actor_name = ""
+    ctx.actor_uuid = ""
+    ctx.target_id = 0
+    ctx.target_name = ""
+    ctx.text_arg = ""
+    ctx.pos_x = 0.0
+    ctx.pos_y = 0.0
+    ctx.pos_z = 0.0
+    ctx.block_x = 0
+    ctx.block_y = 0
+    ctx.block_z = 0
+    ctx.block_state_id = 0u32
+    ctx.int_arg = 0i64
+    ctx.float_arg = 0.0
+    ctx.channel = ""
+    ctx.payload.clear()
+    ctx.meta_prefix = ""
+    ctx.meta_suffix = ""
+    ctx.meta_chat_color = ""
+    ctx.actor_op_level = 0u8
+    ctx.actor_gamemode = 0u8
+    ctx.actor_health = 20.0f32
+    ctx.actor_inventory_snap = ""
+    ctx.online_players.clear()
+    ctx.menu_id = ""
+    ctx.click_button = 0
+    ctx.click_mode = 0
+    ctx.entity_id = 0
+    ctx.entity_kind = ""
+    ctx.world_name = "world"
+    ctx.cancel_event = false
+    ctx.cancel_reason = ""
+    ctx.perm_result = PERM_UNSET
+    ctx.reply_text = ""
+    ctx.suggestions.clear()
+    ctx.handled_command = false
+    ctx.actions.clear()
+    ctx.post_hit_hp = 0.0f32
+}
+
+pub fn HotPluginContext.emit_broadcast(mut ctx: HotPluginContext, text: str) {
+    ctx.actions.push(.Broadcast { text: own_str(text) })
+}
+
+pub fn HotPluginContext.emit_message(mut ctx: HotPluginContext, target: u64, text: str) {
+    ctx.actions.push(.SendMessage { target, text: own_str(text) })
+}
+
+pub fn HotPluginContext.emit_set_block(mut ctx: HotPluginContext, x: i32, y: i32, z: i32, state_id: u32) {
+    ctx.actions.push(.SetBlock { x, y, z, state_id })
+}
+
+pub fn HotPluginContext.emit_set_score(mut ctx: HotPluginContext, objective: str, player: str, value: i64) {
+    ctx.actions.push(.SetScore { objective: own_str(objective), player: own_str(player), value })
+}
+
+pub fn HotPluginContext.emit_add_score(mut ctx: HotPluginContext, objective: str, player: str, delta: i64) {
+    ctx.actions.push(.AddScore { objective: own_str(objective), player: own_str(player), delta })
+}
+
+pub fn HotPluginContext.emit_kick(mut ctx: HotPluginContext, target: u64, reason: str) {
+    ctx.actions.push(.Kick { target, reason: own_str(reason) })
+}
+
+pub fn HotPluginContext.emit_schedule_after(mut ctx: HotPluginContext, delay_ticks: u64, tag: str) {
+    ctx.actions.push(.ScheduleAfter { delay_ticks, tag: own_str(tag) })
+}
+
+pub fn HotPluginContext.emit_teleport(
+    mut ctx: HotPluginContext,
+    target: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+) {
+    ctx.actions.push(.Teleport { target, x, y, z, yaw, pitch })
+}
+
+pub fn HotPluginContext.emit_set_gamemode(mut ctx: HotPluginContext, target: u64, gamemode: u8) {
+    ctx.actions.push(.SetGamemode { target, gamemode })
+}
+
+pub fn HotPluginContext.emit_set_health(mut ctx: HotPluginContext, target: u64, health: f32, food: i32) {
+    ctx.actions.push(.SetHealth { target, health, food })
+}
+
+pub fn HotPluginContext.emit_give_item(mut ctx: HotPluginContext, target: u64, item_name: str, count: u8) {
+    ctx.actions.push(.GiveItem { target, item_name: own_str(item_name), count })
+}
+
+pub fn HotPluginContext.emit_clear_inventory(mut ctx: HotPluginContext, target: u64) {
+    ctx.actions.push(.ClearInventory { target })
+}
+
+pub fn HotPluginContext.emit_restore_inventory(mut ctx: HotPluginContext, target: u64, serialized: str) {
+    ctx.actions.push(.RestoreInventory { target, serialized: own_str(serialized) })
+}
+
+pub fn HotPluginContext.emit_set_world_border(
+    mut ctx: HotPluginContext,
+    size: f64,
+    center_x: f64,
+    center_z: f64,
+    lerp_ticks: u64,
+) {
+    ctx.actions.push(.SetWorldBorder { size, center_x, center_z, lerp_ticks })
+}
+
+pub fn HotPluginContext.emit_send_action_bar(mut ctx: HotPluginContext, target: u64, text: str) {
+    ctx.actions.push(.SendActionBar { target, text: own_str(text) })
+}
+
+pub fn HotPluginContext.emit_send_title(mut ctx: HotPluginContext, target: u64, title: str, subtitle: str) {
+    ctx.actions.push(.SendTitle { target, title: own_str(title), subtitle: own_str(subtitle) })
+}
+
+pub fn HotPluginContext.emit_send_plugin_message(
+    mut ctx: HotPluginContext,
+    target: u64,
+    channel: str,
+    payload: [u8],
+) {
+    ctx.actions.push(.SendPluginMessage {
+        target,
+        channel: own_str(channel),
+        payload: own_bytes(payload),
+    })
+}
+
+pub fn HotPluginContext.emit_set_vanished(
+    mut ctx: HotPluginContext,
+    target: u64,
+    vanished: bool,
+    see_level: u8,
+) {
+    ctx.actions.push(.SetVanished { target, vanished, see_level })
+}
+
+pub fn HotPluginContext.emit_run_console_command(mut ctx: HotPluginContext, command: str) {
+    ctx.actions.push(.RunConsoleCommand { command: own_str(command) })
+}
+
+pub fn HotPluginContext.emit_set_permission_node(
+    mut ctx: HotPluginContext,
+    subject: str,
+    node: str,
+    allowed: bool,
+) {
+    ctx.actions.push(.SetPermissionNode {
+        subject: own_str(subject),
+        node: own_str(node),
+        allowed,
+    })
+}
+
+pub fn HotPluginContext.emit_set_player_meta(
+    mut ctx: HotPluginContext,
+    target_name: str,
+    prefix: str,
+    suffix: str,
+) {
+    ctx.actions.push(.SetPlayerMeta {
+        target_name: own_str(target_name),
+        prefix: own_str(prefix),
+        suffix: own_str(suffix),
+    })
+}
+
+pub fn HotPluginContext.emit_set_chat_color(mut ctx: HotPluginContext, target_name: str, color_code: str) {
+    ctx.actions.push(.SetChatColor { target_name: own_str(target_name), color_code: own_str(color_code) })
+}
+
+pub fn HotPluginContext.emit_mount_seat(
+    mut ctx: HotPluginContext,
+    target: u64,
+    x: f64,
+    y: f64,
+    z: f64,
+    pose: u8,
+) {
+    ctx.actions.push(.MountSeat { target, x, y, z, pose })
+}
+
+pub fn HotPluginContext.emit_dismount_seat(mut ctx: HotPluginContext, target: u64) {
+    ctx.actions.push(.DismountSeat { target })
+}
+
+pub fn HotPluginContext.emit_log_telemetry(mut ctx: HotPluginContext, stream: str, json_line: str) {
+    ctx.actions.push(.LogTelemetry { stream: own_str(stream), json_line: own_str(json_line) })
+}
+
+pub fn HotPluginContext.emit_save_plugin_data(mut ctx: HotPluginContext, key: str, value: str) {
+    ctx.persisted_data.insert(own_str(key), own_str(value))
+    ctx.actions.push(.SavePluginData {
+        plugin_name: own_str(ctx.plugin_name),
+        key: own_str(key),
+        value: own_str(value),
+    })
+}
+
+pub fn HotPluginContext.emit_delete_plugin_data(mut ctx: HotPluginContext, key: str) {
+    let _ = ctx.persisted_data.remove(key)
+    ctx.actions.push(.DeletePluginData {
+        plugin_name: own_str(ctx.plugin_name),
+        key: own_str(key),
+    })
+}
+
+pub fn HotPluginContext.get_persisted_data(ctx: HotPluginContext, key: str) -> Option<str> {
+    ctx.persisted_data.lookup(key)
+}
+
+pub fn HotPluginContext.emit_open_chest_menu(
+    mut ctx: HotPluginContext,
+    target: u64,
+    menu_id: str,
+    title: str,
+    rows: u8,
+) {
+    ctx.actions.push(.OpenChestMenu {
+        target,
+        menu_id: own_str(menu_id),
+        title: own_str(title),
+        rows,
+    })
+}
+
+pub fn HotPluginContext.emit_set_menu_slot(
+    mut ctx: HotPluginContext,
+    target: u64,
+    menu_id: str,
+    slot: u8,
+    item_name: str,
+    count: u8,
+    display_name: str,
+    lore: str,
+) {
+    ctx.actions.push(.SetMenuSlot {
+        target,
+        menu_id: own_str(menu_id),
+        slot,
+        item_name: own_str(item_name),
+        count,
+        display_name: own_str(display_name),
+        lore: own_str(lore),
+    })
+}
+
+pub fn HotPluginContext.emit_close_menu(mut ctx: HotPluginContext, target: u64) {
+    ctx.actions.push(.CloseMenu { target })
+}
+
+pub fn HotPluginContext.emit_set_tab_header_footer(
+    mut ctx: HotPluginContext,
+    target: u64,
+    header: str,
+    footer: str,
+) {
+    ctx.actions.push(.SetTabHeaderFooter {
+        target,
+        header: own_str(header),
+        footer: own_str(footer),
+    })
+}
+
+pub fn HotPluginContext.emit_set_boss_bar(
+    mut ctx: HotPluginContext,
+    target: u64,
+    bar_id: str,
+    title: str,
+    progress: f32,
+    color: u8,
+    style: u8,
+) {
+    ctx.actions.push(.SetBossBar {
+        target,
+        bar_id: own_str(bar_id),
+        title: own_str(title),
+        progress,
+        color,
+        style,
+    })
+}
+
+pub fn HotPluginContext.emit_remove_boss_bar(mut ctx: HotPluginContext, target: u64, bar_id: str) {
+    ctx.actions.push(.RemoveBossBar {
+        target,
+        bar_id: own_str(bar_id),
+    })
+}
+
+pub fn HotPluginContext.emit_set_sidebar_lines(
+    mut ctx: HotPluginContext,
+    target: u64,
+    title: str,
+    lines: [str],
+) {
+    ctx.actions.push(.SetSidebarLines {
+        target,
+        title: own_str(title),
+        lines: own_str_vec(lines),
+    })
+}
+
+pub fn HotPluginContext.emit_set_team_meta(
+    mut ctx: HotPluginContext,
+    team_name: str,
+    display_name: str,
+    prefix: str,
+    suffix: str,
+    color: u8,
+    nametag_vis: u8,
+    members: [str],
+) {
+    ctx.actions.push(.SetTeamMeta {
+        team_name: own_str(team_name),
+        display_name: own_str(display_name),
+        prefix: own_str(prefix),
+        suffix: own_str(suffix),
+        color,
+        nametag_vis,
+        members: own_str_vec(members),
+    })
+}
+
+pub fn HotPluginContext.emit_spawn_display_entity(
+    mut ctx: HotPluginContext,
+    entity_key: str,
+    entity_kind: str,
+    world: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    text: str,
+    scale: f32,
+    billboard: u8,
+    glowing: bool,
+) {
+    ctx.actions.push(.SpawnDisplayEntity {
+        entity_key: own_str(entity_key),
+        entity_kind: own_str(entity_kind),
+        world: own_str(world),
+        x,
+        y,
+        z,
+        yaw,
+        pitch,
+        text: own_str(text),
+        scale,
+        billboard,
+        glowing,
+    })
+}
+
+pub fn HotPluginContext.emit_update_display_entity(
+    mut ctx: HotPluginContext,
+    entity_key: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+    text: str,
+    scale: f32,
+    billboard: u8,
+    glowing: bool,
+) {
+    ctx.actions.push(.UpdateDisplayEntity {
+        entity_key: own_str(entity_key),
+        x,
+        y,
+        z,
+        yaw,
+        pitch,
+        text: own_str(text),
+        scale,
+        billboard,
+        glowing,
+    })
+}
+
+pub fn HotPluginContext.emit_remove_display_entity(mut ctx: HotPluginContext, entity_key: str) {
+    ctx.actions.push(.RemoveDisplayEntity { entity_key: own_str(entity_key) })
+}
+
+pub fn HotPluginContext.emit_create_world(
+    mut ctx: HotPluginContext,
+    name: str,
+    env: str,
+    generator: str,
+    seed: i64,
+) {
+    ctx.actions.push(.CreateWorld {
+        name: own_str(name),
+        env: own_str(env),
+        generator: own_str(generator),
+        seed,
+    })
+}
+
+pub fn HotPluginContext.emit_unload_world(mut ctx: HotPluginContext, name: str) {
+    ctx.actions.push(.UnloadWorld { name: own_str(name) })
+}
+
+pub fn HotPluginContext.emit_set_world_gamerule(
+    mut ctx: HotPluginContext,
+    world: str,
+    rule: str,
+    value: str,
+) {
+    ctx.actions.push(.SetWorldGamerule {
+        world: own_str(world),
+        rule: own_str(rule),
+        value: own_str(value),
+    })
+}
+
+pub fn HotPluginContext.emit_set_world_time_weather(
+    mut ctx: HotPluginContext,
+    world: str,
+    day_time: i64,
+    weather: str,
+    duration_ticks: i32,
+) {
+    ctx.actions.push(.SetWorldTimeWeather {
+        world: own_str(world),
+        day_time,
+        weather: own_str(weather),
+        duration_ticks,
+    })
+}
+
+pub fn HotPluginContext.emit_teleport_world(
+    mut ctx: HotPluginContext,
+    target: u64,
+    world: str,
+    x: f64,
+    y: f64,
+    z: f64,
+    yaw: f32,
+    pitch: f32,
+) {
+    ctx.actions.push(.TeleportWorld {
+        target,
+        world: own_str(world),
+        x,
+        y,
+        z,
+        yaw,
+        pitch,
+    })
+}
+
+pub fn HotPluginContext.emit_http_post_json(
+    mut ctx: HotPluginContext,
+    tag: str,
+    url: str,
+    json_body: str,
+    auth_header: str,
+) {
+    ctx.actions.push(.HttpPostJson {
+        tag: own_str(tag),
+        url: own_str(url),
+        json_body: own_str(json_body),
+        auth_header: own_str(auth_header),
+    })
+}
+
+pub fn HotPluginContext.emit_suppress_death_drops(mut ctx: HotPluginContext, target: u64) {
+    ctx.actions.push(.SuppressDeathDrops { target })
+}
+
+pub fn HotPluginContext.emit_place_container_loot(
+    mut ctx: HotPluginContext,
+    world: str,
+    x: i32,
+    y: i32,
+    z: i32,
+    items_spec: str,
+) {
+    ctx.actions.push(.PlaceContainerLoot {
+        world: own_str(world),
+        x,
+        y,
+        z,
+        items_spec: own_str(items_spec),
+    })
+}
+
+pub fn HotPluginContext.emit_transfer_player_death_loot(
+    mut ctx: HotPluginContext,
+    target: u64,
+    x: i32,
+    y: i32,
+    z: i32,
+) {
+    ctx.actions.push(.TransferPlayerDeathLoot { target, x, y, z })
+}
+
+pub fn HotPluginContext.emit_set_viewer_profile_mask(
+    mut ctx: HotPluginContext,
+    viewer: u64,
+    target_uuid: str,
+    display_name: str,
+    skin_value: str,
+    skin_signature: str,
+) {
+    ctx.actions.push(.SetViewerProfileMask {
+        viewer,
+        target_uuid: own_str(target_uuid),
+        display_name: own_str(display_name),
+        skin_value: own_str(skin_value),
+        skin_signature: own_str(skin_signature),
+    })
+}
+
+pub fn HotPluginContext.emit_clear_viewer_profile_mask(
+    mut ctx: HotPluginContext,
+    viewer: u64,
+    target_uuid: str,
+) {
+    ctx.actions.push(.ClearViewerProfileMask {
+        viewer,
+        target_uuid: own_str(target_uuid),
+    })
+}
+
+pub fn HotPluginContext.emit_place_structure(
+    mut ctx: HotPluginContext,
+    world: str,
+    structure_id: str,
+    x: i32,
+    y: i32,
+    z: i32,
+    rotation: str,
+) {
+    ctx.actions.push(.PlaceStructure {
+        world: own_str(world),
+        structure_id: own_str(structure_id),
+        x,
+        y,
+        z,
+        rotation: own_str(rotation),
+    })
+}
+
+pub fn HotPluginContext.emit_regen_region(
+    mut ctx: HotPluginContext,
+    world: str,
+    x1: i32,
+    y1: i32,
+    z1: i32,
+    x2: i32,
+    y2: i32,
+    z2: i32,
+    seed_or_fill: str,
+) {
+    ctx.actions.push(.RegenRegion {
+        world: own_str(world),
+        x1,
+        y1,
+        z1,
+        x2,
+        y2,
+        z2,
+        seed_or_fill: own_str(seed_or_fill),
+    })
+}
+
+test "HotPluginContext owns strings and preserves state across prepare_event" {
+    let ctx = HotPluginContext.new("arena")
+    ctx.scores.insert(own_str("Alice"), 42i64)
+    ctx.lists.insert(own_str("bans"), [own_str("Bob")])
+    ctx.blobs.insert(own_str("kit"), own_bytes([1u8, 2u8, 3u8]))
+    ctx.arena_players.push(1u64)
+    ctx.emit_broadcast("hello")
+    ctx.emit_send_action_bar(1u64, "bar")
+    ctx.emit_send_title(1u64, "T", "Sub")
+    ctx.emit_send_plugin_message(1u64, "test:ch", [9u8, 8u8])
+    ctx.emit_set_permission_node("Alice", "xb.test", true)
+    ctx.perm_result = PERM_ALLOW
+    ctx.reply_text = own_str("ok")
+    ctx.suggestions.push(own_str("alpha"))
+    ctx.handled_command = true
+    assert ctx.actions.len() == 5
+    ctx.prepare_event(HOT_EVENT_TICK, 100, 2)
+    assert ctx.actions.is_empty()
+    assert ctx.perm_result == PERM_UNSET
+    assert ctx.reply_text.is_empty()
+    assert ctx.suggestions.is_empty()
+    assert !ctx.handled_command
+    assert ctx.tick == 100
+    assert ctx.players_online == 2
+    assert ctx.scores.get_view("Alice") is .Some(v) && v == 42i64
+    assert ctx.lists.get_view("bans") is .Some(items) && items.len() == 1
+    assert ctx.blobs.get_view("kit") is .Some(raw) && raw.len() == 3
+    assert ctx.arena_players.len() == 1
+}
+
+test "HotPluginContext Phase A additive capabilities preserve persisted_data and reset transient fields" {
+    let ctx = HotPluginContext.new("xb_test_ext")
+    ctx.emit_save_plugin_data("cfg:prefix", "[Test]")
+    ctx.emit_open_chest_menu(1u64, "main", "Main Menu", 3u8)
+    ctx.emit_set_menu_slot(1u64, "main", 4u8, "minecraft:diamond", 1u8, "Play", "Click to play")
+    ctx.emit_close_menu(1u64)
+    ctx.emit_set_tab_header_footer(0u64, "Welcome", "Online: 1")
+    ctx.emit_set_boss_bar(1u64, "combat", "Combat: 15s", 1.0f32, BOSSBAR_COLOR_RED, BOSSBAR_STYLE_PROGRESS)
+    ctx.emit_remove_boss_bar(1u64, "combat")
+    let lines: Vec<str> = ["Line 1", "Line 2"]
+    ctx.emit_set_sidebar_lines(1u64, "Server", lines.view_of())
+    let members: Vec<str> = ["Alice"]
+    ctx.emit_set_team_meta("00_admin", "Admin", "[A] ", "", 12u8, NAMETAG_ALWAYS, members.view_of())
+    ctx.emit_spawn_display_entity("holo:spawn:0", "text_display", "world", 0.5, 65.0, 0.5, 0.0f32, 0.0f32, "Hello", 1.0f32, BILLBOARD_CENTER, false)
+    ctx.emit_update_display_entity("holo:spawn:0", 0.5, 66.0, 0.5, 0.0f32, 0.0f32, "Updated", 1.2f32, BILLBOARD_CENTER, true)
+    ctx.emit_remove_display_entity("holo:spawn:0")
+    ctx.emit_create_world("lobby", "normal", "flat", 42i64)
+    ctx.emit_set_world_gamerule("lobby", "pvp", "false")
+    ctx.emit_set_world_time_weather("lobby", 6000i64, "clear", 6000)
+    ctx.emit_teleport_world(1u64, "lobby", 0.5, 64.0, 0.5, 0.0f32, 0.0f32)
+    ctx.emit_unload_world("lobby")
+    ctx.emit_http_post_json("chat", "https://discord.com/api/webhooks/1/tok", "{\"content\":\"hi\"}", "")
+
+    assert ctx.actions.len() == 18
+    assert ctx.get_persisted_data("cfg:prefix") is .Some(v) && v == "[Test]"
+
+    ctx.menu_id = own_str("main")
+    ctx.click_button = 1
+    ctx.click_mode = 2
+    ctx.entity_id = 42
+    ctx.entity_kind = own_str("villager")
+    ctx.world_name = own_str("lobby")
+
+    ctx.prepare_event(HOT_EVENT_ENTITY_INTERACT, 200, 3)
+    assert ctx.actions.is_empty()
+    assert ctx.menu_id.is_empty()
+    assert ctx.click_button == 0
+    assert ctx.click_mode == 0
+    assert ctx.entity_id == 0
+    assert ctx.entity_kind.is_empty()
+    assert ctx.world_name == "world"
+    assert ctx.get_persisted_data("cfg:prefix") is .Some(v) && v == "[Test]"
+
+    ctx.emit_delete_plugin_data("cfg:prefix")
+    assert ctx.get_persisted_data("cfg:prefix").is_none()
+    assert ctx.actions.len() == 1
+}
+
+test "HotPluginContext v3 additive events and actions preserve ABI version" {
+    assert HOT_ABI_VERSION == 0x5842_0002u32
+    assert HOT_EVENT_MOB_DAMAGE == 27u32
+    assert HOT_EVENT_ITEM_CRAFT == 28u32
+    assert HOT_EVENT_ITEM_CONSUME == 29u32
+    assert HOT_EVENT_VILLAGER_TRADE == 30u32
+
+    let ctx = HotPluginContext.new("xb_test_v3")
+    ctx.post_hit_hp = 6.5f32
+    ctx.emit_suppress_death_drops(7u64)
+    ctx.emit_place_container_loot("world", 1, 64, 2, "minecraft:diamond:2")
+    ctx.emit_transfer_player_death_loot(7u64, 3, 64, 4)
+    ctx.emit_set_viewer_profile_mask(1u64, "00000000-0000-0000-0000-000000000002", "Masked", "val", "sig")
+    ctx.emit_clear_viewer_profile_mask(1u64, "00000000-0000-0000-0000-000000000002")
+    ctx.emit_place_structure("world", "minecraft:igloo", 10, 64, 10, "clockwise_90")
+    ctx.emit_regen_region("arena", 0, 60, 0, 10, 70, 10, "air")
+    assert ctx.actions.len() == 7u64
+    ctx.prepare_event(HOT_EVENT_MOB_DAMAGE, 300u64, 2u64)
+    assert ctx.post_hit_hp == 0.0f32
+    assert ctx.actions.is_empty()
+}
+
+test "ABI_SCHEMA_HASH matches canonical FNV-1a and roundtrips hex and probes" {
+    assert HOT_ABI_VERSION == 0x5842_0002u32
+    assert HOT_ABI_VERSION_SCHEMA == 0x5842_0102u32
+    assert HOT_RET_ERROR == -2i32
+    assert HOT_RET_TRAP_BASE == -100i32
+    assert HOT_EVENT_MOD_REGISTER == 31u32
+    assert HOT_EVENT_MOD_FROZEN == 32u32
+    assert HOT_EVENT_MOD_ITEM_USE == 33u32
+    assert HOT_EVENT_MOD_ITEM_ATTACK == 34u32
+    assert HOT_EVENT_MOD_BLOCK_PLACE == 35u32
+    assert HOT_EVENT_MOD_BLOCK_BREAK == 36u32
+    assert HOT_EVENT_MOD_BLOCK_INTERACT == 37u32
+    assert HOT_EVENT_MOD_ENTITY_INTERACT == 38u32
+    assert HOT_EVENT_MOD_PAYLOAD == 39u32
+    assert HOT_EVENT_HEALTH_CHECK == 40u32
+
+    let computed = compute_abi_schema_hash(ABI_SCHEMA_CANONICAL)
+    assert computed == ABI_SCHEMA_HASH
+
+    // Hex format and parse roundtrip (with and without 0x/0X prefix, upper & lower)
+    let hex = format_schema_hash_hex(ABI_SCHEMA_HASH)
+    assert hex.len() == 16u64
+    assert parse_schema_hash_hex(hex) is .Some(parsed) && parsed == ABI_SCHEMA_HASH
+    assert parse_schema_hash_hex("0x0123456789abcdef") is .Some(p2) && p2 == 0x0123456789ABCDEFu64
+    assert parse_schema_hash_hex("0X0123456789ABCDEF") is .Some(p3) && p3 == 0x0123456789ABCDEFu64
+    assert format_schema_hash_hex(0x0123456789ABCDEFu64) == "0123456789abcdef"
+    assert parse_schema_hash_hex("0x1234").is_none()
+    assert parse_schema_hash_hex("0123456789abcdeg").is_none()
+
+    // Sentinel probe roundtrip for live ABI_SCHEMA_HASH
+    assert handle_abi_probes(HOT_PROBE_ABI_VERSION) is .Some(ver)
+        && ver == HOT_ABI_VERSION_SCHEMA.cast_signed()
+    let .Some(lo) = handle_abi_probes(HOT_PROBE_SCHEMA_LO) else { assert false }
+    let .Some(mid) = handle_abi_probes(HOT_PROBE_SCHEMA_MID) else { assert false }
+    let .Some(hi) = handle_abi_probes(HOT_PROBE_SCHEMA_HI) else { assert false }
+    assert handle_abi_probes(4u64).is_none()
+    assert reconstruct_schema_hash(lo, mid, hi) is .Some(rebuilt) && rebuilt == ABI_SCHEMA_HASH
+
+    // Drifted hash probe roundtrip including top 2 bits set (0xFFFF_FFFF_FFFF_FFFF)
+    let max_hash: u64 = 0xFFFF_FFFF_FFFF_FFFFu64
+    let .Some(mlo) = handle_abi_probes_with_hash(HOT_PROBE_SCHEMA_LO, max_hash) else { assert false }
+    let .Some(mmid) = handle_abi_probes_with_hash(HOT_PROBE_SCHEMA_MID, max_hash) else { assert false }
+    let .Some(mhi) = handle_abi_probes_with_hash(HOT_PROBE_SCHEMA_HI, max_hash) else { assert false }
+    assert reconstruct_schema_hash(mlo, mmid, mhi) is .Some(mrebuilt) && mrebuilt == max_hash
+
+    // Invalid probe component rejection
+    assert reconstruct_schema_hash(-1i32, 0i32, 0i32).is_none()
+    assert reconstruct_schema_hash(0i32, -1i32, 0i32).is_none()
+    assert reconstruct_schema_hash(0i32, 0i32, -1i32).is_none()
+    assert reconstruct_schema_hash(0i32, 0i32, 4i32).is_none()
+}

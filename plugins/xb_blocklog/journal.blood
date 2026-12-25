@@ -1,0 +1,508 @@
+/// Bounded block, container, entity, chat, command, and session audit journal for `xb_blocklog`.
+///
+/// Persistent plugin state lives strictly inside `xb_api.HotPluginContext` so all
+/// logs, chunk spatial buckets, undo stacks, inspector toggles, and counters survive
+/// live `/xreload` swaps with zero `.rodata` dangling pointers:
+/// - `ctx.lists["log_entries"]`: bounded chronological log entries (oldest at index 0)
+/// - `ctx.lists["chunk:<cx>,<cz>"]`: spatial bucket index mapping chunk coords to entry ID strings
+/// - `ctx.lists["undo:<lower>"]`: per-staff undo stack storing `"rb|<id1,id2,...>"` or `"rs|<id1,id2,...>"`
+/// - `ctx.flags["inspect:<lower>"]`: per-player inspector mode flag
+/// - `ctx.counters["next_entry_id"]`: monotonic entry ID generator
+/// - `ctx.counters["evicted_entries"]`: count of entries dropped by `MAX_LOG_ENTRIES`
+/// - `ctx.counters["purged_entries"]`: count of entries removed by `/co purge`
+/// - `ctx.counters["rollbacks_run"]` / `ctx.counters["restores_run"]`
+/// - `ctx.kv["version"]`: plugin version label
+namespace xb_blocklog
+
+pub const PLUGIN_VERSION_LABEL: str = "v1.0.0-alpha.1"
+pub const MAX_LOG_ENTRIES: u64 = 8192u64
+pub const MAX_ROLLBACK_BLOCKS: u64 = 4096u64
+pub const MAX_UNDO_STACK: u64 = 16u64
+pub const DEFAULT_PAGE_SIZE: u64 = 7u64
+pub const TICKS_PER_SEC: u64 = 20u64
+pub const MIN_OP_LEVEL: u8 = 2u8
+
+pub const LIST_LOG_ENTRIES: str = "log_entries"
+pub const CHUNK_KEY_PREFIX: str = "chunk:"
+pub const UNDO_KEY_PREFIX: str = "undo:"
+pub const INSPECT_KEY_PREFIX: str = "inspect:"
+pub const COUNTER_NEXT_ID: str = "next_entry_id"
+pub const COUNTER_EVICTED: str = "evicted_entries"
+pub const COUNTER_PURGED: str = "purged_entries"
+pub const COUNTER_ROLLBACKS: str = "rollbacks_run"
+pub const COUNTER_RESTORES: str = "restores_run"
+pub const KV_VERSION: str = "version"
+
+pub const ACTION_BREAK: str = "break"
+pub const ACTION_PLACE: str = "place"
+pub const ACTION_INTERACT: str = "interact"
+pub const ACTION_CONTAINER: str = "container"
+pub const ACTION_KILL: str = "kill"
+pub const ACTION_CHAT: str = "chat"
+pub const ACTION_CMD: str = "cmd"
+pub const ACTION_SESSION: str = "session"
+
+/// Structured audit journal record persisted inside `ctx.lists["log_entries"]`.
+@derive(Eq, Show)
+pub struct LogEntry {
+    pub id: u64,
+    pub tick: u64,
+    pub action: str,
+    pub actor: str,
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+    pub old_state: u32,
+    pub new_state: u32,
+    pub detail: str,
+    pub rolled_back: bool,
+}
+
+/// Undo batch record popped from `ctx.lists["undo:<lower>"]`.
+@derive(Eq, Show)
+pub struct UndoBatch {
+    /// True if the recorded operation was a rollback (undo restores `new_state`);
+    /// false if it was a restore (undo rolls back to `old_state`).
+    pub was_rollback: bool,
+    pub ids: Vec<u64>,
+}
+
+/// Returns an ASCII-lowercased heap-owned copy of `s`.
+pub fn ascii_lower(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let ch = s.byte(i)
+        let lowered = if ch >= 65u8 && ch <= 90u8 { ch + 32u8 } else { ch }
+        b.push_byte(lowered)
+    }
+    b.into_str_lossy()
+}
+
+/// Escapes `\\`, `|`, `\n`, and `\r` so encoded log entries stay single-line and 11-column safe.
+pub fn escape_field(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    for i in 0u64..n {
+        let ch = s.byte(i)
+        if ch == 92u8 {
+            b.push_byte(92u8)
+            b.push_byte(92u8)
+        } else if ch == 124u8 {
+            b.push_byte(92u8)
+            b.push_byte(112u8)
+        } else if ch == 10u8 {
+            b.push_byte(92u8)
+            b.push_byte(110u8)
+        } else if ch == 13u8 {
+            b.push_byte(92u8)
+            b.push_byte(114u8)
+        } else {
+            b.push_byte(ch)
+        }
+    }
+    b.into_str_lossy()
+}
+
+/// Reverses `escape_field`.
+pub fn unescape_field(s: str) -> str {
+    let n = s.len()
+    let b = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let ch = s.byte(i)
+        if ch == 92u8 && i + 1u64 < n {
+            let nxt = s.byte(i + 1u64)
+            if nxt == 92u8 {
+                b.push_byte(92u8)
+            } else if nxt == 112u8 {
+                b.push_byte(124u8)
+            } else if nxt == 110u8 {
+                b.push_byte(10u8)
+            } else if nxt == 114u8 {
+                b.push_byte(13u8)
+            } else {
+                b.push_byte(nxt)
+            }
+            i += 2u64
+        } else {
+            b.push_byte(ch)
+            i += 1u64
+        }
+    }
+    b.into_str_lossy()
+}
+
+pub fn chunk_key(cx: i32, cz: i32) -> str {
+    xb_api.own_str("${CHUNK_KEY_PREFIX}$cx,$cz")
+}
+
+pub fn undo_key(actor_lower: str) -> str {
+    xb_api.own_str("${UNDO_KEY_PREFIX}$actor_lower")
+}
+
+pub fn inspect_key(actor_lower: str) -> str {
+    xb_api.own_str("${INSPECT_KEY_PREFIX}$actor_lower")
+}
+
+pub fn is_spatial_action(action: str) -> bool {
+    action == ACTION_BREAK
+        || action == ACTION_PLACE
+        || action == ACTION_INTERACT
+        || action == ACTION_CONTAINER
+        || action == ACTION_KILL
+}
+
+pub fn is_block_action(action: str) -> bool {
+    action == ACTION_BREAK || action == ACTION_PLACE
+}
+
+pub fn parse_u64_opt(s: str) -> Option<u64> {
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+}
+
+pub fn parse_i32_opt(s: str) -> Option<i32> {
+    let parsed: Option<i64> = try {
+        .Some(std.num.parse_i64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow { .. } => .None,
+    }
+    if parsed is .Some(v) {
+        if v >= -2147483648i64 && v <= 2147483647i64 {
+            return .Some(v.to_i32())
+        }
+    }
+    .None
+}
+
+pub fn parse_u32_opt(s: str) -> Option<u32> {
+    if parse_u64_opt(s) is .Some(v) {
+        if v <= 4294967295u64 {
+            return .Some(v.to_u32())
+        }
+    }
+    .None
+}
+
+/// Encodes a `LogEntry` into a single pipe-delimited heap-owned line.
+pub fn encode_entry(e: LogEntry) -> str {
+    let rb = if e.rolled_back { "1" } else { "0" }
+    let actor_esc = escape_field(e.actor)
+    let detail_esc = escape_field(e.detail)
+    let b = std.bytes.Bytes.with_capacity(64u64 + actor_esc.len() + detail_esc.len())
+    b.push_u64(e.id)
+    b.push_byte(124u8)
+    b.push_u64(e.tick)
+    b.push_byte(124u8)
+    b.push_str(e.action)
+    b.push_byte(124u8)
+    b.push_str(actor_esc)
+    b.push_byte(124u8)
+    b.push_i64(e.x.to_i64())
+    b.push_byte(124u8)
+    b.push_i64(e.y.to_i64())
+    b.push_byte(124u8)
+    b.push_i64(e.z.to_i64())
+    b.push_byte(124u8)
+    b.push_u64(e.old_state.to_u64())
+    b.push_byte(124u8)
+    b.push_u64(e.new_state.to_u64())
+    b.push_byte(124u8)
+    b.push_str(rb)
+    b.push_byte(124u8)
+    b.push_str(detail_esc)
+    b.into_str_lossy()
+}
+
+/// Decodes a `LogEntry` line previously written by `encode_entry`.
+pub fn decode_entry(line: str) -> Option<LogEntry> {
+    let parts = line.split("|")
+    if parts.len() != 11u64 {
+        return .None
+    }
+    let .Some(id) = parse_u64_opt(parts[0]) else { return .None }
+    let .Some(tick) = parse_u64_opt(parts[1]) else { return .None }
+    let action = xb_api.own_str(parts[2])
+    let actor = unescape_field(parts[3])
+    let .Some(x) = parse_i32_opt(parts[4]) else { return .None }
+    let .Some(y) = parse_i32_opt(parts[5]) else { return .None }
+    let .Some(z) = parse_i32_opt(parts[6]) else { return .None }
+    let .Some(old_state) = parse_u32_opt(parts[7]) else { return .None }
+    let .Some(new_state) = parse_u32_opt(parts[8]) else { return .None }
+    let rolled_back = parts[9] == "1"
+    let detail = unescape_field(parts[10])
+    .Some(LogEntry {
+        id,
+        tick,
+        action,
+        actor,
+        x,
+        y,
+        z,
+        old_state,
+        new_state,
+        detail,
+        rolled_back,
+    })
+}
+
+/// Ensures baseline state exists without overwriting data preserved across `/xreload`.
+pub fn ensure_defaults(mut ctx: xb_api.HotPluginContext) {
+    ctx.kv.insert(xb_api.own_str(KV_VERSION), xb_api.own_str(PLUGIN_VERSION_LABEL))
+    if !ctx.lists.contains(LIST_LOG_ENTRIES) {
+        ctx.lists.insert(xb_api.own_str(LIST_LOG_ENTRIES), [])
+    }
+    if !ctx.counters.contains(COUNTER_NEXT_ID) {
+        ctx.counters.insert(xb_api.own_str(COUNTER_NEXT_ID), 0i64)
+    }
+    if !ctx.counters.contains(COUNTER_EVICTED) {
+        ctx.counters.insert(xb_api.own_str(COUNTER_EVICTED), 0i64)
+    }
+    if !ctx.counters.contains(COUNTER_PURGED) {
+        ctx.counters.insert(xb_api.own_str(COUNTER_PURGED), 0i64)
+    }
+    if !ctx.counters.contains(COUNTER_ROLLBACKS) {
+        ctx.counters.insert(xb_api.own_str(COUNTER_ROLLBACKS), 0i64)
+    }
+    if !ctx.counters.contains(COUNTER_RESTORES) {
+        ctx.counters.insert(xb_api.own_str(COUNTER_RESTORES), 0i64)
+    }
+}
+
+pub fn entry_count(ctx: xb_api.HotPluginContext) -> u64 {
+    if ctx.lists.get_view(LIST_LOG_ENTRIES) is .Some(entries) {
+        return entries.len()
+    }
+    0u64
+}
+
+pub fn chunk_bucket_count(ctx: xb_api.HotPluginContext) -> u64 {
+    let keys = ctx.lists.keys_view()
+    let count: u64 = 0u64
+    for i in 0u64..keys.len() {
+        if keys[i].starts_with(CHUNK_KEY_PREFIX) {
+            count += 1u64
+        }
+    }
+    count
+}
+
+pub fn is_inspecting(ctx: xb_api.HotPluginContext, actor_lower: str) -> bool {
+    if actor_lower.is_empty() {
+        return false
+    }
+    ctx.flags.lookup("inspect:$actor_lower") ?? false
+}
+
+pub fn set_inspecting(mut ctx: xb_api.HotPluginContext, actor_lower: str, enabled: bool) {
+    if actor_lower.is_empty() {
+        return
+    }
+    ctx.flags.insert(inspect_key(actor_lower), enabled)
+}
+
+pub fn add_counter(mut ctx: xb_api.HotPluginContext, key: str, delta: i64) -> i64 {
+    let next = (ctx.counters.lookup(key) ?? 0i64) + delta
+    ctx.counters.insert(xb_api.own_str(key), next)
+    next
+}
+
+priv fn add_id_to_chunk_bucket(mut ctx: xb_api.HotPluginContext, cx: i32, cz: i32, id_str: str) {
+    let ck = chunk_key(cx, cz)
+    let bucket = ctx.lists.remove(ck) ?? []
+    bucket.push(xb_api.own_str(id_str))
+    ctx.lists.insert(ck, bucket)
+}
+
+priv fn remove_id_from_chunk_bucket(mut ctx: xb_api.HotPluginContext, cx: i32, cz: i32, id_str: str) {
+    let ck = chunk_key(cx, cz)
+    let .Some(bucket) = ctx.lists.remove(ck) else { return }
+    let n = bucket.len()
+    let kept: Vec<str> = Vec.with_capacity(n)
+    for i in 0u64..n {
+        if bucket[i] != id_str {
+            kept.push(bucket[i].clone())
+        }
+    }
+    if !kept.is_empty() {
+        ctx.lists.insert(ck, kept)
+    }
+}
+
+/// Drops the oldest `excess` entries from `log_entries` and removes their IDs from chunk buckets.
+priv fn evict_oldest(mut ctx: xb_api.HotPluginContext, move entries: Vec<str>, max_entries: u64) -> (Vec<str>, u64) {
+    let n = entries.len()
+    if n <= max_entries {
+        return (entries, 0u64)
+    }
+    let drop_count = n - max_entries
+    for i in 0u64..drop_count {
+        if decode_entry(entries[i]) is .Some(old) {
+            if is_spatial_action(old.action) {
+                let cp = xb_math.BlockPos.new(old.x, old.y, old.z).chunk_pos()
+                remove_id_from_chunk_bucket(mut ctx, cp.x, cp.z, "${old.id}")
+            }
+        }
+    }
+    let kept: Vec<str> = Vec.with_capacity(max_entries)
+    for i in drop_count..n {
+        kept.push(entries[i].clone())
+    }
+    (kept, drop_count)
+}
+
+/// Appends a new audit record to the bounded journal and indexes spatial actions by chunk.
+pub fn append_entry(
+    mut ctx: xb_api.HotPluginContext,
+    tick: u64,
+    action: str,
+    actor: str,
+    x: i32,
+    y: i32,
+    z: i32,
+    old_state: u32,
+    new_state: u32,
+    detail: str,
+) -> u64 {
+    ensure_defaults(mut ctx)
+    let id = add_counter(mut ctx, COUNTER_NEXT_ID, 1i64).cast_unsigned()
+    let entry = LogEntry {
+        id,
+        tick,
+        action: xb_api.own_str(action),
+        actor: xb_api.own_str(actor),
+        x,
+        y,
+        z,
+        old_state,
+        new_state,
+        detail: xb_api.own_str(detail),
+        rolled_back: false,
+    }
+    let encoded = encode_entry(entry)
+    let entries = ctx.lists.remove(LIST_LOG_ENTRIES) ?? []
+    entries.push(encoded)
+    if is_spatial_action(action) {
+        let cp = xb_math.BlockPos.new(x, y, z).chunk_pos()
+        add_id_to_chunk_bucket(mut ctx, cp.x, cp.z, "$id")
+    }
+    let (trimmed, dropped) = evict_oldest(mut ctx, move entries, MAX_LOG_ENTRIES)
+    ctx.lists.insert(xb_api.own_str(LIST_LOG_ENTRIES), trimmed)
+    if dropped > 0u64 {
+        let _ = add_counter(mut ctx, COUNTER_EVICTED, dropped.cast_signed())
+    }
+    id
+}
+
+/// Collects candidate entry IDs from the chunk bucket rectangle `[min_cx..=max_cx, min_cz..=max_cz]`.
+pub fn collect_chunk_candidates(
+    ctx: xb_api.HotPluginContext,
+    min_cx: i32,
+    max_cx: i32,
+    min_cz: i32,
+    max_cz: i32,
+) -> Set<u64> {
+    let out: Set<u64> = Set.new()
+    let cx = min_cx
+    while cx <= max_cx {
+        let cz = min_cz
+        while cz <= max_cz {
+            if ctx.lists.get_view("chunk:$cx,$cz") is .Some(bucket) {
+                for i in 0u64..bucket.len() {
+                    if parse_u64_opt(bucket[i]) is .Some(id) {
+                        let _ = out.insert(id)
+                    }
+                }
+            }
+            if cz == max_cz {
+                break
+            }
+            cz += 1
+        }
+        if cx == max_cx {
+            break
+        }
+        cx += 1
+    }
+    out
+}
+
+/// Encodes and pushes an undo batch onto `ctx.lists["undo:<actor_lower>"]`, capped at `MAX_UNDO_STACK`.
+pub fn push_undo_batch(
+    mut ctx: xb_api.HotPluginContext,
+    actor_lower: str,
+    was_rollback: bool,
+    ids: [u64],
+) {
+    if actor_lower.is_empty() || ids.is_empty() {
+        return
+    }
+    let b = std.bytes.Bytes.with_capacity(8u64 + ids.len() * 6u64)
+    if was_rollback {
+        b.push_str("rb|")
+    } else {
+        b.push_str("rs|")
+    }
+    for i in 0u64..ids.len() {
+        if i > 0u64 {
+            b.push_byte(44u8)
+        }
+        b.push_u64(ids[i])
+    }
+    let uk = undo_key(actor_lower)
+    let stack = ctx.lists.remove(uk) ?? []
+    stack.push(b.into_str_lossy())
+    if stack.len() > MAX_UNDO_STACK {
+        let drop_count = stack.len() - MAX_UNDO_STACK
+        let kept: Vec<str> = Vec.with_capacity(MAX_UNDO_STACK)
+        for i in drop_count..stack.len() {
+            kept.push(stack[i].clone())
+        }
+        ctx.lists.insert(uk, kept)
+    } else {
+        ctx.lists.insert(uk, stack)
+    }
+}
+
+/// Pops and decodes the most recent undo batch for `actor_lower`.
+pub fn pop_undo_batch(mut ctx: xb_api.HotPluginContext, actor_lower: str) -> Option<UndoBatch> {
+    if actor_lower.is_empty() {
+        return .None
+    }
+    let uk = undo_key(actor_lower)
+    let .Some(stack) = ctx.lists.remove(uk) else { return .None }
+    if stack.is_empty() {
+        return .None
+    }
+    let raw = stack.pop() catch { NotFound { .. } => return .None }
+    if !stack.is_empty() {
+        ctx.lists.insert(uk, stack)
+    }
+    let bar = raw.find("|") catch { NotFound { .. } => return .None }
+    let mode = raw[0u64..bar]
+    let was_rollback = if mode == "rb" {
+        true
+    } else if mode == "rs" {
+        false
+    } else {
+        return .None
+    }
+    let rest = raw[bar + 1u64..raw.len()].clone()
+    let parts = rest.split(",")
+    let ids: Vec<u64> = Vec.with_capacity(parts.len())
+    for i in 0u64..parts.len() {
+        if parse_u64_opt(parts[i]) is .Some(id) {
+            ids.push(id)
+        }
+    }
+    if ids.is_empty() {
+        return .None
+    }
+    .Some(UndoBatch { was_rollback, ids })
+}
