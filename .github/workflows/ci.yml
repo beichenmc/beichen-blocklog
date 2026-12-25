@@ -20,7 +20,7 @@ jobs:
           persist-credentials: false
       - name: Install Blood 0.0.23
         run: |
-          curl -fsSL https://github.com/anomalyco/blood/raw/f3fc22cb0beab5bef698feaf274a7d472deb61af/tools/install/install.sh -o "$RUNNER_TEMP/install.sh"
+          curl -fsSL --retry 3 https://raw.githubusercontent.com/anomalyco/blood/f3fc22cb0beab5bef698feaf274a7d472deb61af/tools/install/install.sh -o "$RUNNER_TEMP/install.sh"
           echo "efcfc001edd1fe2ca77705a0efbed7b780ce7efc7516ed6d64ec13699e1c6fc3  $RUNNER_TEMP/install.sh" | sha256sum -c -
           sh "$RUNNER_TEMP/install.sh" --version 0.0.23
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
